@@ -3320,8 +3320,18 @@ async function startBaileys() {
       }
       if (connection === 'close') {
         baileysConnected = false;
-        const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
+        const disconnectError = lastDisconnect?.error;
+        const code = disconnectError?.output?.statusCode ?? new Boom(disconnectError)?.output?.statusCode;
         const shouldReconnect = code !== DisconnectReason.loggedOut;
+        console.error('\n========== WHATSAPP DISCONNECT DETAILS ==========');
+        console.error('Baileys status code:', code);
+        console.error('Reconnect planned:', shouldReconnect);
+        console.error('Error name:', disconnectError?.name || '(unknown)');
+        console.error('Error message:', disconnectError?.message || '(no message)');
+        console.error('Error status:', disconnectError?.output?.statusCode ?? '(not provided)');
+        console.error('Full disconnect error object:', disconnectError || '(no error object)');
+        if (disconnectError?.stack) console.error('Error stack:\n' + disconnectError.stack);
+        console.error('================================================\n');
         console.log(`Baileys closed (code ${code}). Reconnect: ${shouldReconnect}`);
         reconnecting = false;
         if (shouldReconnect) {
@@ -3334,7 +3344,7 @@ async function startBaileys() {
           let delay;
           if (!isRegistered) {
             delay = 60000 + randBetween(0, 3000);
-            console.log('Not linked yet — showing one pairing code per minute. Enter the MOST RECENT code above and ignore the older ones.');
+            console.log('Not linked yet — waiting for WhatsApp QR authentication. A fresh QR will appear when WhatsApp sends one.');
           } else {
             // Fast recovery for transient drops; mild backoff only if it keeps
             // failing, capped low (15s) so the bot never stays offline long.
@@ -5081,12 +5091,13 @@ const server = app.listen(PORT, () => {
   console.log(`
 ================================
 → MIABE STATUS HD Server Running!
+Build: MIABE-QR-DIAGNOSTIC-v34
 ================================
 Local: http://localhost:${PORT}
 ================================
   `);
   // One-time WhatsApp re-link: when RESET_BAILEYS=true, wipe the saved session
-  // on boot so Baileys starts fresh and prints a new pairing code / QR for the
+  // on boot so Baileys starts fresh and prints a new QR code for the
   // number in WHATSAPP_BUSINESS_NUMBER. Do this ONCE at process start (never on
   // reconnect, which would break an in-progress link). Set RESET_BAILEYS back to
   // false after linking, or every restart will unlink the bot.
@@ -5102,7 +5113,7 @@ Local: http://localhost:${PORT}
           removed++;
         }
       }
-      console.log(`🔑 RESET_BAILEYS=true → cleared ${removed} saved session file(s). A a new WhatsApp QR code will appear below. Set RESET_BAILEYS=false after linking.`);
+      console.log(`🔑 RESET_BAILEYS=true → cleared ${removed} saved session file(s). A new WhatsApp QR code will appear below. Set RESET_BAILEYS=false after linking.`);
     } catch (e) {
       console.error('Failed to clear baileys_auth:', e.message);
     }
