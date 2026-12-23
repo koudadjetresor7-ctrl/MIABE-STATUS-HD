@@ -3207,7 +3207,10 @@ let reconnectAttempts = 0; // drives exponential backoff so a 403 loop doesn't h
 // Where the Baileys session is stored. Configurable so it can point at a mounted
 // persistent volume on any host (Railway volume, Azure Files, etc.). Default keeps
 // the current relative folder so existing deployments are unaffected.
-const BAILEYS_AUTH_DIR = process.env.BAILEYS_AUTH_DIR || 'baileys_auth';
+const configuredBaileysAuthDir = String(process.env.BAILEYS_AUTH_DIR || 'baileys_auth').trim() || 'baileys_auth';
+const BAILEYS_AUTH_DIR = path.isAbsolute(configuredBaileysAuthDir)
+  ? path.resolve(configuredBaileysAuthDir)
+  : path.resolve(__dirname, configuredBaileysAuthDir);
 
 // Device footprint = the client type WhatsApp shows for the linked device. We
 // persist a randomly chosen footprint alongside the auth so it stays consistent
@@ -3243,33 +3246,31 @@ function getOrCreateDeviceFootprint(dir) {
   return choice;
 }
 
-// Resolve the CURRENT WhatsApp Web protocol version at runtime. WhatsApp rejects
-// clients announcing a stale version with a `405` close right after connecting —
-// which looks exactly like a broken link. Baileys ships a hardcoded version that
-// goes stale over time, so we fetch the live version instead: first straight from
-// WhatsApp, then Baileys' own tracker, and only fall back to the bundled default
-// if both network fetches fail. Cached so reconnects don't refetch every time.
+// Use the version tested/recommended by the installed Baileys release.
+// Do NOT prefer fetchLatestWaWebVersion(): it can return a WhatsApp Web
+// version ahead of the protocol support bundled in this Baileys release and
+// cause an immediate 405 during the Noise/WebSocket handshake.
 let cachedWaVersion = null;
+let waVersionResolutionDone = false;
 async function resolveWaVersion() {
-  if (cachedWaVersion) return cachedWaVersion;
+  if (waVersionResolutionDone) return cachedWaVersion;
+  waVersionResolutionDone = true;
   try {
-    const { version } = await fetchLatestWaWebVersion();
-    cachedWaVersion = version;
-    console.log(`WA Web version (live from WhatsApp): ${version.join('.')}`);
-    return cachedWaVersion;
+    const result = await fetchLatestBaileysVersion();
+    if (Array.isArray(result?.version) && result.version.length === 3) {
+      cachedWaVersion = result.version;
+      console.log(`WA Web version (Baileys recommended): ${cachedWaVersion.join('.')}`);
+      if (result.isLatest === false) {
+        console.warn('Installed Baileys package is not the latest release; use the version it recommends only after updating the package deliberately.');
+      }
+      return cachedWaVersion;
+    }
+    console.warn('Baileys version tracker returned no usable version; using bundled default.');
   } catch (e) {
-    console.warn('Could not fetch live WA Web version:', e.message);
+    console.warn('Could not fetch Baileys recommended WA Web version:', e?.message || e);
   }
-  try {
-    const { version } = await fetchLatestBaileysVersion();
-    cachedWaVersion = version;
-    console.log(`WA Web version (Baileys tracker): ${version.join('.')}`);
-    return cachedWaVersion;
-  } catch (e) {
-    console.warn('Could not fetch Baileys tracker version:', e.message);
-  }
-  console.warn('Falling back to Baileys bundled WA Web version (may be stale → 405 risk).');
-  return undefined; // let makeWASocket use its bundled default
+  console.warn('Using Baileys bundled WA Web version.');
+  return undefined;
 }
 
 async function startBaileys() {
@@ -3278,7 +3279,10 @@ async function startBaileys() {
 
   try {
     const { state, saveCreds } = await useMultiFileAuthState(BAILEYS_AUTH_DIR);
+    fs.mkdirSync(BAILEYS_AUTH_DIR, { recursive: true });
     const waVersion = await resolveWaVersion();
+    console.log(`Baileys auth directory: ${BAILEYS_AUTH_DIR}`);
+    console.log(`WhatsApp credentials registered: ${state?.creds?.registered === true}`);
 
     const rawSock = makeWASocket({
       auth: state,
@@ -3286,10 +3290,10 @@ async function startBaileys() {
       // Use the live WhatsApp Web version so WhatsApp doesn't 405 us for looking
       // outdated. `undefined` means "use Baileys' bundled default" (fetch failed).
       ...(waVersion ? { version: waVersion } : {}),
-      // Random-but-persisted device footprint: consistent across reconnects of
-      // this session, but a fresh RESET_BAILEYS re-link picks a new one so the
-      // new device doesn't look like the previously flagged one.
-      browser: getOrCreateDeviceFootprint(BAILEYS_AUTH_DIR),
+      // Keep a stable, conventional browser identity. Randomly changing the
+      // device fingerprint between fresh links can make troubleshooting and
+      // WhatsApp's device validation less predictable.
+      browser: Browsers.macOS('Desktop'),
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
@@ -3312,6 +3316,7 @@ async function startBaileys() {
       const { connection, lastDisconnect, qr } = update;
       // Display the standard WhatsApp QR code in the terminal for device linking.
       if (qr) {
+        console.log('WhatsApp sent a QR event — rendering it now.');
         console.log('\n=========================================');
         console.log('  SCANNE CE QR CODE AVEC WHATSAPP');
         console.log('  WhatsApp → Appareils connectés → Connecter un appareil');
@@ -3323,6 +3328,7 @@ async function startBaileys() {
         const disconnectError = lastDisconnect?.error;
         const code = disconnectError?.output?.statusCode ?? new Boom(disconnectError)?.output?.statusCode;
         const shouldReconnect = code !== DisconnectReason.loggedOut;
+        console.error('WhatsApp disconnect data:', JSON.stringify(disconnectError?.data || {}));
         console.error('\n========== WHATSAPP DISCONNECT DETAILS ==========');
         console.error('Baileys status code:', code);
         console.error('Reconnect planned:', shouldReconnect);
@@ -5091,7 +5097,7 @@ const server = app.listen(PORT, () => {
   console.log(`
 ================================
 → MIABE STATUS HD Server Running!
-Build: MIABE-QR-DIAGNOSTIC-v34
+Build: MIABE-BAILEYS-405-FIX-v35
 ================================
 Local: http://localhost:${PORT}
 ================================
