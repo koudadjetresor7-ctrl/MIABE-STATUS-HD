@@ -6,17 +6,29 @@ const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegStatic = require('ffmpeg-static');
+
+// Make ffmpeg-static discoverable as the bare `ffmpeg` command used by Baileys.
+// fluent-ffmpeg uses the absolute path separately; Baileys launches `ffmpeg` via PATH.
+if (ffmpegStatic) {
+  const ffmpegDir = path.dirname(ffmpegStatic);
+  const currentPath = process.env.PATH || '';
+  const pathEntries = currentPath.split(path.delimiter);
+  if (!pathEntries.some((entry) => entry.toLowerCase() === ffmpegDir.toLowerCase())) {
+    process.env.PATH = `${ffmpegDir}${path.delimiter}${currentPath}`;
+  }
+}
 const ffprobePath = require('ffprobe-static').path;
-const axios = require('axios');
 const rateLimit = require('express-rate-limit');
 const ipKeyGenerator = rateLimit.ipKeyGenerator;
 const compression = require('compression');
 const crypto = require('crypto');
+const readline = require('readline');
 const { URL } = require('url');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const {
   default: makeWASocket,
+  downloadContentFromMessage,
   useMultiFileAuthState,
   DisconnectReason,
   Browsers,
@@ -99,7 +111,26 @@ const {
   MAX_ENCODE_ATTEMPTS,
 } = require('./src/server/encodeExec');
 const { CLIP_DURATION_LIMIT } = require('./src/shared/constants');
-require('dotenv').config();
+// Load the project's .env explicitly and let it override a stale ADMIN_PASSWORD
+// inherited from a previous shell/service environment. This is important on
+// Windows where Node may be launched from a terminal that already has an old
+// ADMIN_PASSWORD value.
+const dotenv = require('dotenv');
+const envCandidates = [
+  path.resolve(__dirname, '.env'),
+  path.resolve(process.cwd(), '.env'),
+];
+let loadedEnvPath = null;
+for (const envPath of envCandidates) {
+  if (fs.existsSync(envPath)) {
+    const result = dotenv.config({ path: envPath, override: true });
+    if (!result.error) loadedEnvPath = envPath;
+    break;
+  }
+}
+if (!loadedEnvPath) {
+  dotenv.config({ override: true });
+}
 
 // ========================
 // APP SETUP
@@ -122,22 +153,39 @@ const PORT = process.env.PORT || 3000;
 app.set('trust proxy', 1);
 
 // ========================
-// LOCAL AUTH + SUBSCRIPTION (7-DAY TRIAL)
+// LOCAL AUTH + SUBSCRIPTION (3-DAY TRIAL)
 // ========================
-const DATA_DIR = path.resolve(process.env.DATA_DIR || 'data');
+// Resolve the persistent data directory relative to this server.js, not the
+// terminal's current working directory. This prevents the admin panel from
+// reading a different empty ./data folder when launched from another location.
+const configuredDataDir = String(process.env.DATA_DIR || 'data').trim() || 'data';
+const DATA_DIR = path.isAbsolute(configuredDataDir)
+  ? path.resolve(configuredDataDir)
+  : path.resolve(__dirname, configuredDataDir);
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const MAINTENANCE_STATE_FILE = path.join(DATA_DIR, 'maintenance-state.json');
 const AUTH_SESSIONS_FILE = path.join(DATA_DIR, 'auth-sessions.json');
 const AUTH_CHALLENGES_FILE = path.join(DATA_DIR, 'auth-challenges.json');
 const ACCOUNT_LINKS_FILE = path.join(DATA_DIR, 'account-links.json');
 const ACCOUNT_LINK_ATTEMPTS_FILE = path.join(DATA_DIR, 'account-link-attempts.json');
 const SUBSCRIPTION_ORDERS_FILE = path.join(DATA_DIR, 'subscription-orders.json');
+const WHATSAPP_BOT_SESSIONS_FILE = path.join(DATA_DIR, 'whatsapp-bot-sessions.json');
+const ADMIN_SESSIONS_FILE = path.join(DATA_DIR, 'admin-sessions.json');
 function readJson(file, fallback) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } }
 function writeJson(file, value) { fs.writeFileSync(file, JSON.stringify(value, null, 2)); }
 function readAccountLinkAttempts() { return readJson(ACCOUNT_LINK_ATTEMPTS_FILE, {}); }
 function writeAccountLinkAttempts(v) { writeJson(ACCOUNT_LINK_ATTEMPTS_FILE, v); }
 function readUsers() { return readJson(USERS_FILE, {}); }
 function writeUsers(v) { writeJson(USERS_FILE, v); }
+function readMaintenanceState() {
+  const state = readJson(MAINTENANCE_STATE_FILE, {});
+  return { enabled: state.enabled === true, message: String(state.message || '') };
+}
+function writeMaintenanceState(state) {
+  writeJson(MAINTENANCE_STATE_FILE, { enabled: state.enabled === true, message: String(state.message || ''), updatedAt: Date.now() });
+}
+let maintenanceState = readMaintenanceState();
 function readAuthSessions() { return readJson(AUTH_SESSIONS_FILE, {}); }
 function writeAuthSessions(v) { writeJson(AUTH_SESSIONS_FILE, v); }
 function readAuthChallenges() { return readJson(AUTH_CHALLENGES_FILE, {}); }
@@ -146,27 +194,15 @@ function readAccountLinks() { return readJson(ACCOUNT_LINKS_FILE, {}); }
 function writeAccountLinks(v) { writeJson(ACCOUNT_LINKS_FILE, v); }
 function readSubscriptionOrders() { return readJson(SUBSCRIPTION_ORDERS_FILE, {}); }
 function writeSubscriptionOrders(v) { writeJson(SUBSCRIPTION_ORDERS_FILE, v); }
-const TRIAL_DAYS = Number(process.env.TRIAL_DAYS || 7);
+function readWhatsAppBotSessions() { return readJson(WHATSAPP_BOT_SESSIONS_FILE, {}); }
+function writeWhatsAppBotSessions(v) { writeJson(WHATSAPP_BOT_SESSIONS_FILE, v); }
+function readAdminSessions() { return readJson(ADMIN_SESSIONS_FILE, {}); }
+function writeAdminSessions(v) { writeJson(ADMIN_SESSIONS_FILE, v); }
+const TRIAL_DAYS = 3;
 const SUBSCRIPTION_DAYS = Number(process.env.SUBSCRIPTION_DAYS || 30);
 const AUTH_DEV_MODE = String(process.env.AUTH_DEV_MODE || 'true').toLowerCase() === 'true';
 const MOMO_ENABLED = String(process.env.MOMO_ENABLED || 'false').toLowerCase() === 'true';
 const MOMO_MONTHLY_AMOUNT_XOF = Number(process.env.MOMO_MONTHLY_AMOUNT_XOF || 0);
-// ============================================================
-// CARTFLOX SANDBOX — CLÉS
-// ============================================================
-// Clé PUBLIQUE Sandbox (peut être utilisée côté frontend) :
-// af_test_pub_52f4d87549f7619ec93d8119d5272071e43e626f9d9f74ef
-//
-// IMPORTANT : ne mets JAMAIS la clé SECRÈTE dans le frontend.
-// Mets ta clé secrète Cartflox Sandbox dans le fichier .env du serveur :
-// CARTFLOX_SECRET_KEY=COLLE_ICI_TA_CLE_SECRETE_SANDBOX
-//
-// La clé secrète doit rester uniquement côté backend et ne doit pas être
-// envoyée dans le chat, GitHub, Netlify, le HTML ou le JavaScript frontend.
-const CARTFLOX_SECRET_KEY = String(process.env.CARTFLOX_SECRET_KEY || '').trim();
-const CARTFLOX_PUBLIC_KEY = String(process.env.CARTFLOX_PUBLIC_KEY || 'af_test_pub_52f4d87549f7619ec93d8119d5272071e43e626f9d9f74ef').trim();
-const CARTFLOX_ENABLED = Boolean(CARTFLOX_SECRET_KEY);
-const CARTFLOX_API_URL = String(process.env.CARTFLOX_API_URL || 'https://cartflox.com/api').replace(/\/$/, '');
 const PUBLIC_SITE_URL = String(process.env.PUBLIC_SITE_URL || process.env.APP_URL || '').trim().replace(/\/$/, '');
 
 const SUBSCRIPTION_PLANS = Object.freeze({
@@ -195,25 +231,1220 @@ function subscriptionBaseUntil(user) {
   let until = Math.max(Number(user?.subscriptionUntil || 0), now);
   if (Number(user?.trialUntil || 0) > until) until = Number(user.trialUntil);
   const queue = Array.isArray(user?.subscriptionQueue) ? user.subscriptionQueue : [];
+  const maxAllowedUntil = now + 5 * 365 * 24 * 60 * 60 * 1000;
   for (const item of queue) {
-    if (item && item.status === 'PAID') until = Math.max(until, Number(item.endsAt || 0));
+    const itemEnd = Number(item?.endsAt || 0);
+    if (item && item.status === 'PAID' && itemEnd <= maxAllowedUntil) until = Math.max(until, itemEnd);
   }
   return until;
 }
 
 function hasPaidSubscription(user) {
+  if (user?.subscriptionRevokedAt) return false;
   const now = Date.now();
   return Boolean(
     Number(user?.subscriptionUntil || 0) > now ||
-    (Array.isArray(user?.subscriptionQueue) && user.subscriptionQueue.some(item => item && item.status === 'PAID'))
+    (Array.isArray(user?.subscriptionQueue) && user.subscriptionQueue.some(item => {
+      if (!item || item.status !== 'PAID') return false;
+      const startsAt = Number(item.startsAt || 0);
+      const endsAt = Number(item.endsAt || 0);
+      return startsAt <= now && endsAt > now;
+    }))
   );
 }
 
-// Payment helpers. Cartflox is server-side only; the secret key never reaches the browser.
-function paymentEnabled() { return CARTFLOX_ENABLED; }
-function paymentAmount() { return 0; }
+
+// ========================
+// WHATSAPP SALES BOT
+// ========================
+// The existing Baileys connection is used as the WhatsApp bot transport.
+// This keeps the current MIABE STATUS HD number and does not interfere with
+// media delivery. The customer only has to message the number, choose an offer,
+// confirm, pay, and then receives the personal account link automatically.
+const WHATSAPP_BOT_ENABLED = String(process.env.WHATSAPP_BOT_ENABLED || 'true').toLowerCase() === 'true';
+
+function botPhoneKey(phone) {
+  return normalizePhone(phone);
+}
+
+function getWhatsAppBotSession(phone) {
+  const sessions = readWhatsAppBotSessions();
+  return sessions[botPhoneKey(phone)] || null;
+}
+
+function setWhatsAppBotSession(phone, value) {
+  const sessions = readWhatsAppBotSessions();
+  const key = botPhoneKey(phone);
+  if (!value) delete sessions[key];
+  else sessions[key] = { ...value, updatedAt: Date.now() };
+  writeWhatsAppBotSessions(sessions);
+}
+
+function botOfferText() {
+  return '👋 *MIABE STATUS HD*\n\n' +
+    '📦 Choisis une offre :\n' +
+    '1️⃣ 1 mois — 2 000 FCFA\n' +
+    '2️⃣ 6 mois — 10 000 FCFA\n' +
+    '3️⃣ 12 mois — 18 000 FCFA\n\n' +
+    'Réponds *1*, *2* ou *3*.';
+}
+
+function botPlanChoicesText() {
+  return '📦 Choisis une offre :\n' +
+    '1️⃣ 1 mois — 2 000 FCFA\n' +
+    '2️⃣ 6 mois — 10 000 FCFA\n' +
+    '3️⃣ 12 mois — 18 000 FCFA\n\n' +
+    'Réponds *1*, *2* ou *3*.';
+}
+
+function botCanOfferTrial(phone) {
+  const cleanPhone = normalizePhone(phone);
+  if (!cleanPhone) return false;
+
+  const user = readUsers()[cleanPhone];
+  if (!user || user.trialOfferEligible !== true) return false;
+  if (user.trialStartedAt || user.trialClaimedAt || user.subscriptionRevokedAt) return false;
+  if (Number(user.subscriptionUntil || 0) > Date.now()) return false;
+  if (Array.isArray(user.subscriptionQueue) &&
+      user.subscriptionQueue.some(item => item && item.status === 'PAID')) return false;
+
+  // Un achat ou une commande antérieure rend également l'essai indisponible.
+  const hasPriorOrder = Object.values(readSubscriptionOrders()).some(order =>
+    order && normalizePhone(order.phone) === cleanPhone
+  );
+  return !hasPriorOrder;
+}
+
+function botHelpText(phone = '') {
+  return '🤖 *COMMANDES*\n\n' +
+    '📦 *MENU* : offres\n' +
+    '🛒 *ACHETER* : abonnement\n' +
+    (botCanOfferTrial(phone) ? '🎁 *ESSAI* : 3 jours gratuits\n' : '') +
+    '👤 *MON COMPTE* : statut\n' +
+    '📖 *TUTO* : guide photo/vidéo\n' +
+    '❓ *AIDE* : commandes';
+}
+
+function botTutorialText() {
+  return '📖 *TUTO PHOTO/VIDÉO HD*\n\n' +
+    '1️⃣ Vérifie ton abonnement.\n' +
+    '2️⃣ Envoie le média en *Document* (📎 → Document).\n' +
+    '3️⃣ Réponds *OUI* pour une légende, *NON* sinon.\n' +
+    '4️⃣ Télécharge le fichier reçu → *Transférer* → *Mon statut* → *Envoyer*.\n\n' +
+    '💡 Ne modifie pas le fichier pour garder la qualité.';
+}
+
+function botWelcomeText() {
+  return '👋 *Bienvenue sur MIABE STATUS HD !*\n\n' +
+    'Envoie *MENU* pour les offres ou *TUTO* pour le guide.';
+}
+
+function botConfirmationText(planKey) {
+  const plan = subscriptionPlan(planKey);
+  if (!plan) return botOfferText();
+  return `✅ *${plan.label}* — *${plan.amount.toLocaleString('fr-FR')} FCFA*\n\n` +
+    'Réponds *OUI* pour continuer ou *NON* pour revenir.';
+}
+
+function botPaymentMethodText(planKey) {
+  const plan = subscriptionPlan(planKey);
+  if (!plan) return botOfferText();
+  return `✅ *${plan.label}* — *${plan.amount.toLocaleString('fr-FR')} FCFA*\n` +
+    '💳 Paiement :\n' +
+    '1️⃣ *MOOV MONEY*\n' +
+    '2️⃣ *MIXX BY YAS*\n\n' +
+    'Réponds *1* ou *2*.';
+}
+
+function botPublicSiteRequest() {
+  // The WhatsApp bot has no browser request to inherit the scheme from.
+  // getPublicSiteUrl() must therefore use the configured public URL, while
+  // still generating plain HTTP for local development (localhost:3000).
+  return { protocol: '', headers: {}, get: () => '' };
+}
+
+function botFormatDate(timestamp) {
+  const value = Number(timestamp || 0);
+  if (!value) return '—';
+  return new Intl.DateTimeFormat('fr-FR', {
+    timeZone: 'Africa/Lome',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).format(new Date(value));
+}
+
+function phoneHasAccountHistory(phone) {
+  const cleanPhone = normalizePhone(phone);
+  if (!cleanPhone) return true;
+  if (readUsers()[cleanPhone]) return true;
+  if (Object.values(readSubscriptionOrders()).some(order => order && normalizePhone(order.phone) === cleanPhone)) return true;
+  if (getWhatsAppBotSession(cleanPhone)) return true;
+  if (Object.values(readAuthSessions()).some(session => session && normalizePhone(session.phone) === cleanPhone)) return true;
+  if (Object.values(readAuthChallenges()).some(challenge => challenge && normalizePhone(challenge.phone) === cleanPhone)) return true;
+  if (Object.values(readAccountLinks()).some(link => link && normalizePhone(link.phone) === cleanPhone)) return true;
+  return false;
+}
+
+function ensureBotUser(phone, userId = '', options = {}) {
+  const cleanPhone = normalizePhone(phone);
+  if (!cleanPhone) return null;
+  const users = readUsers();
+  const now = Date.now();
+  let user = users[cleanPhone];
+
+  if (!user) {
+    user = {
+      phone: cleanPhone,
+      createdAt: now,
+      trialUntil: 0,
+      subscriptionUntil: 0,
+      trialOfferEligible: options.trialOfferEligible === true,
+    };
+  }
+
+  if (userId) user.userId = String(userId);
+  user.lastWhatsAppBotAt = now;
+  users[cleanPhone] = user;
+  writeUsers(users);
+  return user;
+}
+
+function botTrialPromptText() {
+  return '👋 *Bienvenue sur MIABE STATUS HD !*\n\n' +
+    '🎁 Tu peux demander un *essai gratuit de 3 jours*, réservé aux nouveaux numéros qui n’ont jamais eu de compte ni d’abonnement.\n\n' +
+    '👉 Envoie *ESSAI* pour activer tes 3 jours gratuits.\n' +
+    'Ou envoie *MENU* pour voir les abonnements payants.';
+}
+
+function findBotOrderForPhone(phone) {
+  const cleanPhone = normalizePhone(phone);
+  const orders = readSubscriptionOrders();
+  return Object.values(orders)
+    .filter(order =>
+      order &&
+      normalizePhone(order.phone) === cleanPhone &&
+      order.paymentMode === 'WHATSAPP_BOT'
+    )
+    .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))[0] || null;
+}
+
+function findSubscriptionQueueItem(user, orderId) {
+  const queue = Array.isArray(user?.subscriptionQueue) ? user.subscriptionQueue : [];
+  return queue.find(item => item && item.orderId === orderId) || null;
+}
+
+async function createWhatsAppBotPayment(phone, planKey, paymentMethod) {
+  const cleanPhone = normalizePhone(phone);
+  const plan = subscriptionPlan(planKey);
+  if (!plan) throw new Error('Offre d’abonnement invalide.');
+
+  const method = String(paymentMethod || '').toUpperCase();
+  if (!['MOOV_MONEY', 'MIXX_BY_YAS'].includes(method)) {
+    throw new Error('Moyen de paiement invalide.');
+  }
+
+  ensureBotUser(cleanPhone);
+  const orderId = `MIABE-BOT-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const orders = readSubscriptionOrders();
+  orders[orderId] = {
+    id: orderId,
+    phone: cleanPhone,
+    plan: planKey,
+    label: plan.label,
+    amount: plan.amount,
+    days: plan.days,
+    status: 'PENDING',
+    paymentMode: 'WHATSAPP_MANUAL',
+    paymentMethod: method,
+    paymentNumber: method === 'MIXX_BY_YAS' ? '72204628' : '96059173',
+    createdAt: Date.now(),
+    bot: true,
+  };
+  writeSubscriptionOrders(orders);
+  setWhatsAppBotSession(cleanPhone, { state:'PAYMENT_PENDING', plan:planKey, orderId, paymentMethod:method });
+  return { order: orders[orderId] };
+}
+
+
+async function sendWhatsAppBotMessage(phone, message) {
+  if (!sock || !baileysConnected) throw new Error('Baileys not connected');
+  return sendWhatsAppMessage(toJid(phone), message);
+}
+
+// ========================
+// TERMINAL ANNOUNCEMENTS + MAINTENANCE CONTROLS
+// ========================
+const consoleRL = readline.createInterface({ input: process.stdin, output: process.stdout });
+let consoleMode = 'command';
+let pendingBroadcastText = '';
+let startupBroadcastPrompted = false;
+let broadcastInProgress = false;
+
+function showConsoleHelp() {
+  console.log('\n🧰 COMMANDES TERMINAL MIABE');
+  console.log('  annonce              Envoyer un message personnalisé aux clients');
+  console.log('  maintenance on       Activer la maintenance et prévenir les clients');
+  console.log('  maintenance off      Désactiver la maintenance et prévenir les clients');
+  console.log('  status               Afficher la connexion et l’état maintenance');
+  console.log('  verifier-paiements   Vérifier les commandes en attente');
+  console.log('  effacer users        Sauvegarder puis effacer les comptes (confirmation renforcée)');
+  console.log('  aide                 Afficher cette aide');
+  console.log('');
+}
+
+function promptStartupBroadcastOnce() {
+  if (startupBroadcastPrompted || !process.stdin.isTTY) return;
+  startupBroadcastPrompted = true;
+  console.log(`\n📣 Envoyer une notification ${maintenanceState.enabled ? 'de maintenance' : 'de démarrage'} à tous les clients enregistrés ? (o/n)`);
+  consoleRL.setPrompt('Envoyer ? [o/n] > ');
+  consoleMode = 'startup-confirm';
+  consoleRL.prompt();
+}
+
+async function broadcastToRegisteredClients(message) {
+  if (broadcastInProgress) {
+    console.log('⚠️ Un envoi collectif est déjà en cours.');
+    return { sent: 0, failed: 0, skipped: true };
+  }
+  if (!sock || !baileysConnected) {
+    console.log('❌ WhatsApp n’est pas connecté. Aucun message envoyé.');
+    return { sent: 0, failed: 0, skipped: true };
+  }
+  const users = readUsers();
+  const recipients = [...new Set(Object.keys(users).map(normalizePhone).filter(phone => {
+    const digits = String(phone || '').replace(/\D/g, '');
+    return digits.length >= 8 && digits.length <= 15;
+  }))];
+  if (!recipients.length) {
+    console.log('ℹ️ Aucun numéro client valide dans data/users.json.');
+    return { sent: 0, failed: 0 };
+  }
+
+  broadcastInProgress = true;
+  let sent = 0;
+  let failed = 0;
+  console.log(`📣 Envoi en cours à ${recipients.length} client(s), avec une pause de 2 secondes.`);
+  try {
+    for (const phone of recipients) {
+      try {
+        await sendWhatsAppBotMessage(phone, message);
+        sent++;
+        console.log(`✓ Envoyé : ${phone}`);
+      } catch (error) {
+        failed++;
+        console.error(`✗ Échec ${phone} : ${error?.message || error}`);
+      }
+      // Pacing to avoid a burst of outbound messages.
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  } finally {
+    broadcastInProgress = false;
+    console.log(`📊 Envoi terminé : ${sent} envoyé(s), ${failed} échec(s).`);
+  }
+  return { sent, failed };
+}
+
+const PAYMENT_FOLLOWUP_AFTER_MS = Math.max(5, Number(process.env.PAYMENT_FOLLOWUP_AFTER_MINUTES || 30)) * 60 * 1000;
+let paymentFollowupCheckRunning = false;
+
+async function checkPendingPaymentFollowups(forceLog = false) {
+  if (paymentFollowupCheckRunning) return;
+  if (!sock || !baileysConnected) {
+    if (forceLog) console.log('WhatsApp non connecté ; vérification reportée.');
+    return;
+  }
+  paymentFollowupCheckRunning = true;
+  const now = Date.now();
+  let notified = 0;
+  let failed = 0;
+  try {
+    const orders = readSubscriptionOrders();
+    let changed = false;
+    for (const order of Object.values(orders)) {
+      if (!order || order.bot !== true || order.paymentMode !== 'WHATSAPP_MANUAL' || order.status !== 'PENDING') continue;
+      if (order.followupNotifiedAt || now - Number(order.createdAt || now) < PAYMENT_FOLLOWUP_AFTER_MS) continue;
+      const phone = normalizePhone(order.phone);
+      if (!phone) continue;
+      const hasReference = /^\d{10}$/.test(String(order.transactionReference || ''));
+      const message = hasReference
+        ? '⏳ *Paiement toujours en vérification*\n\nNous avons reçu ta référence. La vérification de ton paiement est toujours en cours. Si tu as déjà payé et que ton abonnement ne s’active pas, contacte le support en indiquant ta référence.'
+        : '⏳ *Commande toujours en attente*\n\nSi tu as payé, envoie ta référence au format exact : *Ref 1234567890* (10 chiffres). Si tu ne souhaites plus continuer, envoie *ANNULER*.';
+      try {
+        await sendWhatsAppBotMessage(phone, message);
+        order.followupNotifiedAt = now;
+        order.followupType = hasReference ? 'REFERENCE_PENDING' : 'REFERENCE_MISSING';
+        orders[order.id] = order;
+        changed = true;
+        notified++;
+        console.log(`✓ Rappel paiement envoyé : ${phone} (${hasReference ? 'référence reçue' : 'référence manquante'})`);
+      } catch (error) {
+        failed++;
+        console.warn(`✗ Rappel paiement impossible pour ${phone}:`, error?.message || error);
+      }
+      await new Promise(resolve => setTimeout(resolve, 1200));
+    }
+    if (changed) writeSubscriptionOrders(orders);
+    if (forceLog || notified || failed) console.log(`📊 Suivi paiements : ${notified} rappel(s), ${failed} échec(s).`);
+  } finally {
+    paymentFollowupCheckRunning = false;
+  }
+}
+
+// Vérifie régulièrement les commandes qui n’ont pas abouti, sans rejeter ni annuler automatiquement.
+setInterval(() => {
+  checkPendingPaymentFollowups(false).catch(error => console.error('Suivi paiements échoué:', error?.message || error));
+}, 5 * 60 * 1000);
+
+function askConsoleConfirmation(mode, question) {
+  consoleMode = mode;
+  console.log(question);
+  consoleRL.setPrompt('Confirmer ? [o/n] > ');
+  consoleRL.prompt();
+}
+
+consoleRL.on('line', (rawLine) => {
+  const line = String(rawLine || '').trim();
+  const lower = line.toLowerCase();
+  const yes = ['o', 'oui', 'y', 'yes'].includes(lower);
+  const no = ['n', 'non', 'no'].includes(lower);
+
+  if (consoleMode === 'users-delete-confirm') {
+    if (yes) {
+      consoleMode = 'users-delete-phrase';
+      console.log('⚠️ Dernière étape : tape exactement SUPPRIMER TOUS LES UTILISATEURS pour continuer.');
+      consoleRL.setPrompt('Confirmation exacte > ');
+    } else {
+      consoleMode = 'command';
+      consoleRL.setPrompt('MIABE> ');
+      console.log('Suppression annulée.');
+      consoleRL.prompt();
+    }
+    return;
+  }
+
+  if (consoleMode === 'users-delete-phrase') {
+    consoleMode = 'command';
+    consoleRL.setPrompt('MIABE> ');
+    if (line === 'SUPPRIMER TOUS LES UTILISATEURS') {
+      try {
+        if (fs.existsSync(USERS_FILE)) {
+          const backupPath = `${USERS_FILE}.backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+          fs.copyFileSync(USERS_FILE, backupPath);
+          writeUsers({});
+          console.log(`✅ Comptes effacés. Sauvegarde conservée : ${backupPath}`);
+          console.log('ℹ️ Les commandes de paiement, sessions et autres fichiers n’ont pas été supprimés.');
+        } else {
+          writeUsers({});
+          console.log('ℹ️ Aucun fichier users.json n’existait ; un fichier vide a été créé.');
+        }
+      } catch (error) {
+        console.error('❌ Suppression impossible :', error.message);
+      }
+    } else {
+      console.log('❌ Texte incorrect. Suppression annulée.');
+    }
+    consoleRL.prompt();
+    return;
+  }
+
+  if (consoleMode === 'startup-confirm') {
+    consoleMode = 'command';
+    consoleRL.setPrompt('MIABE> ');
+    if (yes) {
+      broadcastToRegisteredClients(maintenanceState.enabled ? (maintenanceState.message || '🛠️ MIABE STATUS HD est en maintenance. Réessaie plus tard.') : '✅ MIABE STATUS HD est démarré et connecté. Le service est disponible.').catch(error => console.error('Annonce démarrage échouée:', error));
+    } else {
+      console.log('ℹ️ Notification de démarrage ignorée.');
+    }
+    showConsoleHelp();
+    consoleRL.prompt();
+    return;
+  }
+
+  if (consoleMode === 'broadcast-message') {
+    if (!line) {
+      console.log('Le message est vide. Tape le texte à envoyer :');
+      consoleRL.prompt();
+      return;
+    }
+    pendingBroadcastText = line;
+    askConsoleConfirmation('broadcast-confirm', `\n📣 Message à envoyer :\n${pendingBroadcastText}\n\nEnvoyer à tous les clients enregistrés ?`);
+    return;
+  }
+
+  if (consoleMode === 'broadcast-confirm') {
+    consoleMode = 'command';
+    consoleRL.setPrompt('MIABE> ');
+    if (yes) broadcastToRegisteredClients(pendingBroadcastText).catch(error => console.error('Annonce échouée:', error));
+    else console.log('ℹ️ Annonce annulée.');
+    pendingBroadcastText = '';
+    consoleRL.prompt();
+    return;
+  }
+
+  if (consoleMode === 'maintenance-on-confirm') {
+    consoleMode = 'command';
+    consoleRL.setPrompt('MIABE> ');
+    if (yes) {
+      maintenanceState = { enabled: true, message: '🛠️ MIABE STATUS HD est en maintenance. Réessaie un peu plus tard.' };
+      writeMaintenanceState(maintenanceState);
+      console.log('🛠️ Mode maintenance ACTIVÉ. Les clients ne peuvent plus utiliser le bot jusqu’à sa désactivation.');
+      broadcastToRegisteredClients(maintenanceState.message).catch(error => console.error('Annonce maintenance échouée:', error));
+    } else console.log('ℹ️ Activation de la maintenance annulée.');
+    consoleRL.prompt();
+    return;
+  }
+
+  if (consoleMode === 'maintenance-off-confirm') {
+    consoleMode = 'command';
+    consoleRL.setPrompt('MIABE> ');
+    if (yes) {
+      maintenanceState = { enabled: false, message: '' };
+      writeMaintenanceState(maintenanceState);
+      console.log('✅ Mode maintenance DÉSACTIVÉ.');
+      broadcastToRegisteredClients('✅ MIABE STATUS HD est de nouveau disponible. Tu peux reprendre tes envois.').catch(error => console.error('Annonce reprise échouée:', error));
+    } else console.log('ℹ️ Désactivation de la maintenance annulée.');
+    consoleRL.prompt();
+    return;
+  }
+
+  if (!line) { consoleRL.prompt(); return; }
+  if (['aide', 'help', '?'].includes(lower)) {
+    showConsoleHelp();
+  } else if (['annonce', 'broadcast'].includes(lower)) {
+    consoleMode = 'broadcast-message';
+    console.log('✍️ Tape le message à envoyer (une seule ligne) :');
+    consoleRL.setPrompt('Message > ');
+    consoleRL.prompt();
+    return;
+  } else if (lower === 'maintenance on' || lower === 'maintenance activer') {
+    askConsoleConfirmation('maintenance-on-confirm', '⚠️ Activer la maintenance et envoyer un avis à tous les clients ?');
+    return;
+  } else if (lower === 'maintenance off' || lower === 'maintenance desactiver' || lower === 'maintenance désactiver') {
+    askConsoleConfirmation('maintenance-off-confirm', 'Désactiver la maintenance et annoncer la reprise à tous les clients ?');
+    return;
+  } else if (lower === 'status' || lower === 'statut') {
+    console.log(`WhatsApp : ${baileysConnected ? 'connecté' : 'déconnecté'} | Maintenance : ${maintenanceState.enabled ? 'ACTIVÉE' : 'désactivée'} | Envoi collectif : ${broadcastInProgress ? 'en cours' : 'inactif'}`);
+  } else if (['effacer users', 'supprimer users', 'effacer utilisateurs'].includes(lower)) {
+    askConsoleConfirmation('users-delete-confirm', '⚠️ Cette action va vider data/users.json après création d’une sauvegarde. Les commandes et autres fichiers ne seront pas effacés. Continuer ?');
+    return;
+  } else if (['verifier-paiements', 'vérifier-paiements', 'paiements en attente'].includes(lower)) {
+    checkPendingPaymentFollowups(true).catch(error => console.error('Vérification paiements échouée:', error.message));
+  } else {
+    console.log('Commande inconnue. Tape « aide » pour la liste.');
+  }
+  consoleRL.setPrompt('MIABE> ');
+  consoleRL.prompt();
+});
+
+consoleRL.on('close', () => {
+  // The HTTP server remains active if stdin is closed (e.g. a service manager).
+});
+
+async function sendWhatsAppBotPaymentLink(phone, _paymentUrl, planKey, orderId = '', paymentMethod = '') {
+  const plan = subscriptionPlan(planKey);
+  const amount = plan?.amount?.toLocaleString('fr-FR') || '';
+  const method = String(paymentMethod || '').toUpperCase();
+  const paymentNumber = method === 'MIXX_BY_YAS' ? '72204628' : '96059173';
+  const methodLabel = method === 'MIXX_BY_YAS' ? 'MIXX BY YAS' : 'MOOV MONEY';
+
+  await sendWhatsAppBotMessage(phone,
+    `✅ Ta commande est bien enregistrée !\n\n` +
+    `📦 Offre : *${plan?.label || ''}*\n` +
+    `💰 Montant : *${amount} FCFA*\n` +
+    `💳 Paiement : *${methodLabel}*\n` +
+    `📱 Numéro : *${paymentNumber}*\n` +
+    (orderId ? `🧾 Référence : *${orderId}*\n\n` : '\n') +
+    `Effectue le paiement de *${amount} FCFA* sur le numéro *${paymentNumber}* via ${methodLabel}.\n\n` +
+    'Après le paiement, envoie la référence de transaction composée de 10 chiffres au format : *Ref 1234567890*.'
+  );
+}
+
+
+function canonicalWhatsAppAdminPhone(phone) {
+  // Compare phone numbers as digits only: +228..., 00228..., and 228... must match.
+  return String(phone || '').replace(/\D/g, '').replace(/^00/, '');
+}
+
+function getWhatsAppAdminPhones() {
+  const configured = [
+    process.env.ADMIN_WHATSAPP_NUMBERS || '',
+    process.env.ADMIN_WHATSAPP_NUMBER || '',
+  ].join(',');
+  return [...new Set(configured.split(/[,;\r\n]+/).map(canonicalWhatsAppAdminPhone).filter(Boolean))];
+}
+
+function isWhatsAppAdmin(phone) {
+  const cleanPhone = canonicalWhatsAppAdminPhone(phone);
+  return Boolean(cleanPhone && getWhatsAppAdminPhones().includes(cleanPhone));
+}
+
+async function notifyAdminWhatsAppOrder(order) {
+  const adminPhones = getWhatsAppAdminPhones();
+  if (!adminPhones.length || !order || !/^\d{10}$/.test(String(order.transactionReference || ''))) return false;
+  const plan = subscriptionPlan(order.plan);
+  const amount = plan?.amount?.toLocaleString('fr-FR') || String(order.amount || '');
+  const message =
+    '🔔 *COMMANDE MIABE STATUS HD*\n\n' +
+    `📱 Numéro émetteur / client : *${normalizePhone(order.phone)}*\n` +
+    `📦 Offre : ${plan?.label || order.label || order.plan}\n` +
+    `💰 Montant : ${amount} FCFA\n` +
+    `💳 Paiement : ${order.paymentMethod === 'MIXX_BY_YAS' ? 'MIXX BY YAS' : 'MOOV MONEY'}\n` +
+    `📱 Numéro de paiement : ${order.paymentNumber || '—'}\n` +
+    `🧾 Commande : ${order.id}\n` +
+    `🔢 Référence de transaction : ${order.transactionReference || 'Pas encore reçue'}\n\n` +
+    (order.status === 'ACTIVATED' ? '✅ Cette commande est déjà activée.' :
+      '🚨 Vérifie le paiement.\n' +
+      `Réponds *YES${order.transactionReference}* pour activer ou *NO${order.transactionReference}* pour refuser.`);
+  let sent = false;
+  for (const adminPhone of adminPhones) {
+    try {
+      await sendWhatsAppBotMessage(adminPhone, message);
+      sent = true;
+    } catch (err) {
+      console.warn(`WhatsApp bot: notification admin impossible pour ${adminPhone}:`, err?.message || err);
+    }
+  }
+  return sent;
+}
+
+async function handleWhatsAppAdminCommand(phone, text) {
+  if (!isWhatsAppAdmin(phone)) return false;
+  const cleanPhone = normalizePhone(phone);
+  const input = String(text || '').trim();
+  const upper = input.toUpperCase().replace(/\s+/g, ' ');
+  const send = message => sendWhatsAppBotMessage(cleanPhone, message);
+  // Declare the shared regex match before its first use (USERS/LISTE/etc.).
+  // A later `let match` put the binding in the temporal dead zone and crashed
+  // every admin command that reached the USERS parser.
+  let match;
+  const help = '🛠️ *ADMIN MIABE*\n' +
+    'CMD — aide\n' +
+    'LISTE — paiements à traiter\n' +
+    'USERS [page] — lister les utilisateurs et abonnements\n' +
+    'INFO numéro — détail d’un utilisateur\n' +
+    'YESréférence — valider\n' +
+    'NOréférence — refuser\n' +
+    'OFFnuméro — révoquer';
+
+  if (['CMD', 'AIDE', 'ADMIN AIDE', 'ADMIN HELP', 'ADMIN', 'HELP'].includes(upper)) {
+    await send(help); return true;
+  }
+
+  // Liste paginée de tous les comptes, avec leur statut et leurs périodes payées futures.
+  match = input.match(/^USERS(?:\s+(\d+))?$/i);
+  if (match) {
+    const users = readUsers();
+    const entries = Object.entries(users).sort((a, b) =>
+      normalizePhone(a[0]).localeCompare(normalizePhone(b[0]))
+    );
+    const pageSize = 10;
+    const totalPages = Math.max(1, Math.ceil(entries.length / pageSize));
+    const page = Math.min(Math.max(1, Number(match[1] || 1)), totalPages);
+    const slice = entries.slice((page - 1) * pageSize, page * pageSize);
+    if (!entries.length) {
+      await send('👥 Aucun utilisateur enregistré.');
+      return true;
+    }
+    const now = Date.now();
+    const lines = slice.map(([key, user], index) => {
+      const phoneNumber = normalizePhone(user?.phone || key);
+      const access = accountAccess(user);
+      const queue = Array.isArray(user?.subscriptionQueue) ? user.subscriptionQueue : [];
+      const paidFuture = queue.filter(item => item && item.status === 'PAID' && Number(item.endsAt || 0) > now)
+        .sort((a, b) => Number(a.startsAt || 0) - Number(b.startsAt || 0));
+      const current = paidFuture.find(item => Number(item.startsAt || 0) <= now && Number(item.endsAt || 0) > now);
+      const next = paidFuture.find(item => Number(item.startsAt || 0) > now);
+      const plan = current?.label || user?.currentPlanLabel || user?.lastManualSubscription?.plan || '—';
+      const statusLabel = ({ SUBSCRIBED: 'ACTIF', TRIAL: 'ESSAI', EXPIRED: 'EXPIRÉ', REVOKED: 'RÉVOQUÉ', SIGNED_OUT: 'SANS ACCÈS' })[access.status] || access.status;
+      return `${(page - 1) * pageSize + index + 1}. ${phoneNumber}\n   Statut: ${statusLabel}\n   Offre: ${plan}\n   Expire: ${access.until ? botFormatDate(access.until) : '—'}${next ? `\n   Prochain: ${next.label || next.plan} (${botFormatDate(next.startsAt)})` : ''}`;
+    });
+    await send(`👥 *UTILISATEURS MIABE*\nPage ${page}/${totalPages} · ${entries.length} compte(s)\n\n${lines.join('\n\n')}\n\n${page < totalPages ? `Page suivante: USERS ${page + 1}` : 'Fin de la liste.'}`);
+    return true;
+  }
+
+  if (['LISTE', 'COMMANDES'].includes(upper)) {
+    const orders = Object.values(readSubscriptionOrders())
+      .filter(order => order?.bot === true && order.paymentMode === 'WHATSAPP_MANUAL' && /^\d{10}$/.test(String(order.transactionReference || '')) && !['ACTIVATED', 'REJECTED'].includes(order.status))
+      .sort((a,b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+    if (!orders.length) { await send('Aucune commande en attente.'); return true; }
+    await send('📋 *EN ATTENTE*\n' + orders.slice(0, 12).map(order =>
+      `${normalizePhone(order.phone)} · ${Number(order.amount || 0).toLocaleString('fr-FR')} F\nRéf: ${order.transactionReference}\nYES${order.transactionReference} / NO${order.transactionReference}`
+    ).join('\n\n'));
+    return true;
+  }
+
+  match = input.match(/^(?:COMMANDE)\s+(.+)$/i);
+  if (match) {
+    const order = readSubscriptionOrders()[match[1].trim()];
+    if (!order || order.bot !== true) await send('Commande introuvable.');
+    else await send(`${order.id}\nClient: ${normalizePhone(order.phone)}\nOffre: ${order.label || order.plan}\nMontant: ${Number(order.amount || 0).toLocaleString('fr-FR')} F\nRéf: ${order.transactionReference || 'absente'}\nÉtat: ${order.status}`);
+    return true;
+  }
+
+  // Paiement: format court demandé par l'admin, sans espace ni ID de commande.
+  // Accepte aussi YES 1234567890 / NO 1234567890 pour tolérer un espace.
+  match = input.match(/^(?:YES|OUI|OK|VALIDER)\s*(\d{10})$/i);
+  if (match) {
+    const reference = match[1];
+    const orders = readSubscriptionOrders();
+    const candidates = Object.values(orders).filter(item => item?.bot === true && item.paymentMode === 'WHATSAPP_MANUAL' && String(item.transactionReference || '') === reference);
+    if (!candidates.length) { await send('Référence introuvable.'); return true; }
+    const pending = candidates.filter(item => !['ACTIVATED', 'PAID', 'REJECTED'].includes(item.status));
+    if (pending.length !== 1) { await send(pending.length ? 'Référence liée à plusieurs commandes. Vérifie LISTE.' : 'Commande déjà traitée.'); return true; }
+    const order = pending[0]; const orderId = order.id;
+    if (['ACTIVATED', 'PAID'].includes(order.status)) { await send('Commande déjà traitée.'); return true; }
+    if (!/^\d{10}$/.test(String(order.transactionReference || ''))) { await send('En attente de la référence client.'); return true; }
+    if (!readUsers()[normalizePhone(order.phone)]) { await send('Compte client introuvable.'); return true; }
+    order.status = 'PAID'; order.paymentVerifiedAt = Date.now(); order.verifiedBy = cleanPhone;
+    orders[orderId] = order; writeSubscriptionOrders(orders);
+    await finalizeWhatsAppBotPayment(order);
+    const refreshed = readSubscriptionOrders();
+    if (refreshed[orderId]) { refreshed[orderId].status = 'ACTIVATED'; refreshed[orderId].activatedAt = Date.now(); refreshed[orderId].activatedBy = cleanPhone; writeSubscriptionOrders(refreshed); }
+    await send(`✅ Activé: ${orderId}`); return true;
+  }
+
+  match = input.match(/^(?:NO|NON|REFUSER)\s*(\d{10})$/i);
+  if (match) {
+    const reference = match[1]; const orders = readSubscriptionOrders();
+    const candidates = Object.values(orders).filter(item => item?.bot === true && item.paymentMode === 'WHATSAPP_MANUAL' && String(item.transactionReference || '') === reference);
+    if (!candidates.length) { await send('Référence introuvable.'); return true; }
+    const pending = candidates.filter(item => !['ACTIVATED', 'PAID', 'REJECTED'].includes(item.status));
+    if (pending.length !== 1) { await send(pending.length ? 'Référence liée à plusieurs commandes. Vérifie LISTE.' : 'Commande déjà traitée.'); return true; }
+    const order = pending[0]; const orderId = order.id;
+    if (['ACTIVATED', 'PAID'].includes(order.status)) { await send('Déjà payée/activée; refus impossible.'); return true; }
+    order.status = 'REJECTED'; order.rejectedAt = Date.now(); order.rejectedBy = cleanPhone; orders[orderId] = order; writeSubscriptionOrders(orders);
+    try {
+      await sendWhatsAppBotMessage(order.phone,
+        '❌ *PAIEMENT / COMMANDE REFUSÉ(E)*\n\n' +
+        `Ta commande MIABE STATUS HD pour l’offre *${order.label || order.plan || 'sélectionnée'}* a été refusée par un administrateur.\n` +
+        `Référence de transaction : *${order.transactionReference || reference}*\n` +
+        (Number(order.amount || 0) ? `Montant déclaré : *${Number(order.amount).toLocaleString('fr-FR')} FCFA*\n` : '') +
+        'Si tu as réellement payé, contacte le support et communique cette référence.');
+    } catch (err) { console.warn(`Notification de refus impossible pour ${normalizePhone(order.phone)}:`, err?.message || err); }
+    await send(`❌ Commande refusée: ${orderId}. Notification client envoyée si WhatsApp est disponible.`); return true;
+  }
+
+  match = input.match(/^(?:OFF|REVOQUER|RÉVOQUER|RESILIER|RÉSILIER|ANNULER)\s+([+\d][+\d\s-]{6,})$/i);
+  if (match) {
+    const clientPhone = normalizePhone(match[1]); const users = readUsers(); const user = users[clientPhone];
+    if (!user) { await send(`Compte introuvable: ${clientPhone}`); return true; }
+    const now = Date.now();
+    const activeUntil = Number(user.subscriptionUntil || 0);
+    const paidQueue = Array.isArray(user.subscriptionQueue) ? user.subscriptionQueue.filter(item => item && item.status === 'PAID') : [];
+    if (activeUntil <= now && paidQueue.length === 0 && user.subscriptionRevokedAt) { await send('Abonnement déjà révoqué.'); return true; }
+    if (activeUntil <= now && paidQueue.length === 0 && !user.trialUntil) { await send('Aucun abonnement actif ou futur à révoquer.'); return true; }
+    // Révocation définitive des périodes actuelles et futures : supprimer la file
+    // d'abonnements du compte pour qu'un nouvel achat reparte de zéro.
+    user.subscriptionQueue = [];
+    user.subscriptionUntil = 0; user.trialUntil = 0;
+    delete user.currentPlan;
+    delete user.currentPlanLabel;
+    delete user.nextSubscription;
+    user.subscriptionRevokedAt = now; user.subscriptionRevokedBy = cleanPhone;
+    user.subscriptionRevocationReason = 'Révocation WhatsApp admin';
+    user.subscriptionCanceledAt = now; user.subscriptionCanceledBy = cleanPhone;
+    users[clientPhone] = user; writeUsers(users);
+    // Annuler aussi les demandes de paiement non encore traitées de ce compte,
+    // afin qu'une ancienne référence ne puisse pas réactiver une ancienne commande.
+    const clientOrders = readSubscriptionOrders();
+    let ordersChanged = false;
+    for (const order of Object.values(clientOrders)) {
+      if (order && normalizePhone(order.phone) === clientPhone && order.bot === true &&
+          !['ACTIVATED', 'REJECTED', 'PAID'].includes(order.status)) {
+        order.status = 'REJECTED';
+        order.rejectedAt = now;
+        order.rejectedBy = cleanPhone;
+        order.rejectionReason = 'Compte révoqué par administrateur';
+        ordersChanged = true;
+      }
+    }
+    if (ordersChanged) writeSubscriptionOrders(clientOrders);
+    try {
+      const sessions = readAuthSessions(); let changed = false;
+      for (const [token, session] of Object.entries(sessions)) {
+        if (session && normalizePhone(session.phone) === clientPhone) { delete sessions[token]; changed = true; }
+      }
+      if (changed) writeAuthSessions(sessions);
+    } catch (err) { console.warn('Session invalidation after WhatsApp revocation failed:', err.message); }
+    try {
+      await sendWhatsAppBotMessage(clientPhone,
+        '⛔ *ABONNEMENT RÉVOQUÉ*\n\n' +
+        'Un administrateur a révoqué ton accès à MIABE STATUS HD. Ton abonnement actif et tes périodes payées en attente ont été annulés.\n\n' +
+        'Si tu penses qu’il s’agit d’une erreur, contacte le support.');
+    } catch (err) { console.warn(`Notification de révocation impossible pour ${clientPhone}:`, err?.message || err); }
+    await send(`⛔ Accès révoqué: ${clientPhone}. Notification client envoyée si WhatsApp est disponible.`); return true;
+  }
+
+  match = input.match(/^(?:INFO|STATUT)\s+([+\d][+\d\s-]{6,})$/i);
+  if (match) {
+    const clientPhone = normalizePhone(match[1]); const user = readUsers()[clientPhone];
+    if (!user) await send(`Compte introuvable: ${clientPhone}`);
+    else {
+      const access = accountAccess(user);
+      const queue = Array.isArray(user.subscriptionQueue) ? user.subscriptionQueue.filter(x => x && x.status === 'PAID') : [];
+      const current = queue.find(x => Number(x.startsAt || 0) <= Date.now() && Number(x.endsAt || 0) > Date.now());
+      await send(`Client: ${clientPhone}\nÉtat: ${access.status}\nOffre: ${current?.label || user.currentPlanLabel || '—'}\nExpire: ${access.until ? botFormatDate(access.until) : '—'}`);
+    }
+    return true;
+  }
+
+  match = input.match(/^(?:ON|ACTIVER)\s+([+\d][+\d\s-]{6,})\s+(1m|6m|12m|1|2|3)$/i);
+  if (match) {
+    const clientPhone = normalizePhone(match[1]);
+    const planKey = ({'1':'1m','2':'6m','3':'12m'})[match[2].toLowerCase()] || match[2].toLowerCase();
+    const plan = subscriptionPlan(planKey);
+    if (!plan) { await send('Formule invalide: 1m, 6m ou 12m.'); return true; }
+    ensureBotUser(clientPhone);
+    const orderId = `MIABE-ADMIN-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const order = { id:orderId, phone:clientPhone, plan:planKey, label:plan.label, amount:plan.amount, days:plan.days, status:'PAID', paymentMode:'ADMIN_MANUAL', paymentMethod:'ADMIN', paymentNumber:'—', transactionReference:'ADMIN-ACTIVATION', createdAt:Date.now(), paymentVerifiedAt:Date.now(), verifiedBy:cleanPhone, bot:true };
+    const orders = readSubscriptionOrders(); orders[orderId] = order; writeSubscriptionOrders(orders);
+    await finalizeWhatsAppBotPayment(order);
+    const refreshed = readSubscriptionOrders(); if (refreshed[orderId]) { refreshed[orderId].status = 'ACTIVATED'; refreshed[orderId].activatedAt = Date.now(); refreshed[orderId].activatedBy = cleanPhone; writeSubscriptionOrders(refreshed); }
+    await send(`✅ Activé ${clientPhone}: ${plan.label}`); return true;
+  }
+
+  if (/^(?:(?:YES|NO|OUI|OK|VALIDER|NON|REFUSER)\s*\d{10}|CMD|YES|OUI|NO|ADMIN|AIDE|HELP|LISTE|USERS|COMMANDES|COMMANDE|OK|VALIDER|NON|REFUSER|OFF|REVOQUER|RÉVOQUER|RESILIER|RÉSILIER|ANNULER|INFO|STATUT|ON|ACTIVER)\b/i.test(input)) {
+    await send('Commande inconnue. Envoie AIDE.'); return true;
+  }
+  return false;
+}
+
+async function finalizeWhatsAppBotPayment(order) {
+  const phone = normalizePhone(order.phone);
+  const usersBefore = readUsers();
+  const beforeUser = usersBefore[phone] || null;
+  const beforeAccess = accountAccess(beforeUser);
+  const wasActive = beforeAccess.status === 'SUBSCRIBED' && beforeAccess.access === true;
+  const previousExpiry = Number(beforeAccess.until || beforeUser?.subscriptionUntil || 0);
+
+  const applied = applyPaidSubscription(order);
+  if (!applied) {
+    console.error(`WhatsApp bot: impossible d'activer ${order.id} pour ${phone}`);
+    return;
+  }
+
+  const users = readUsers();
+  const user = users[phone];
+  const queue = Array.isArray(user?.subscriptionQueue) ? user.subscriptionQueue : [];
+  const validPaid = queue.filter(item => item && item.status === 'PAID' && Number(item.endsAt || 0) <= Date.now() + 5 * 365 * 86400000);
+  const queueItem = findSubscriptionQueueItem(user, order.id);
+  const expiration = Math.max(Number(user?.subscriptionUntil || 0), ...validPaid.map(item => Number(item.endsAt || 0)), Number(queueItem?.endsAt || 0));
+  const renewal = wasActive || previousExpiry > Date.now();
+
+  setWhatsAppBotSession(phone, {
+    state: 'COMPLETED',
+    plan: order.plan,
+    orderId: order.id,
+    expiresAt: expiration,
+  });
+
+  const confirmation = renewal
+    ? ('✅ *Réabonnement confirmé !*\n\n' +
+       '🎉 Ton nouvel abonnement a été ajouté à celui qui est en cours. La durée a été cumulée automatiquement.\n\n' +
+       `📦 Nouvelle formule : ${order.label}\n` +
+       `💰 Montant payé : ${Number(order.amount).toLocaleString('fr-FR')} FCFA\n` +
+       `📅 Nouvelle date d’expiration : *${botFormatDate(expiration)}*\n\n` +
+       'Merci pour ta fidélité !')
+    : ('✅ *Paiement confirmé !*\n\n' +
+       '🎉 Ton abonnement MIABE STATUS HD est maintenant actif.\n\n' +
+       `📦 Formule : ${order.label}\n` +
+       `💰 Montant payé : ${Number(order.amount).toLocaleString('fr-FR')} FCFA\n` +
+       `📅 Date d’expiration : *${botFormatDate(expiration)}*\n\n` +
+       'Merci pour ta confiance !');
+
+  try {
+    await sendWhatsAppBotMessage(phone, confirmation);
+    console.log(`✓ WhatsApp bot: payment confirmation sent to ${phone} for ${order.id}`);
+  } catch (err) {
+    console.error(`WhatsApp bot confirmation failed for ${phone}:`, err.message);
+  }
+}
+
+async function handleWhatsAppSalesBot(phone, text, userId = '', messageMeta = {}) {
+  if (!WHATSAPP_BOT_ENABLED) return false;
+
+  const cleanPhone = normalizePhone(phone);
+  if (!cleanPhone) return false;
+
+  const normalized = String(text || '').trim().toLowerCase();
+  const session = getWhatsAppBotSession(cleanPhone);
+  const userBeforeBotMessage = readUsers()[cleanPhone] || null;
+  const isNewBotContact = !userBeforeBotMessage?.lastWhatsAppBotAt;
+  const isNewNumberEver = !phoneHasAccountHistory(cleanPhone);
+
+  // Do not steal existing activation-code or website-auth messages.
+  if (/\bauth-[a-z0-9]{6}\b/i.test(text || '')) return false;
+  if (/\bcode\b\s*(?:is)?\s*:?\s*[A-Z0-9]{9}\b/i.test(text || '')) return false;
+  if (/\bactivation code[:\s]+[A-Z0-9]{9}\b/i.test(text || '')) return false;
+  if (/\b[A-Z0-9]{9}\b/.test(text || '') && String(text).trim() === String(text).trim().toUpperCase()) return false;
+
+  const botUser = ensureBotUser(cleanPhone, userId, { trialOfferEligible: isNewNumberEver });
+
+  // IMPORTANT: a completed WhatsApp conversation must never remain stuck on
+  // the old personal-link response after the subscription has expired or has
+  // been revoked by the administrator. Re-read the account state on EVERY
+  // incoming message so the bot can restart the renewal flow automatically.
+  const currentUsers = readUsers();
+  const currentUser = currentUsers[cleanPhone] || botUser;
+  const currentAccess = accountAccess(currentUser);
+  const paidActive = currentAccess.status === 'SUBSCRIBED' && currentAccess.access === true;
+
+
+  // Consistent cancellation for unfinished purchase steps. Never erase a payment
+  // already submitted for admin verification.
+  if (['annuler', 'cancel'].includes(normalized) && session && ['CHOOSE_PLAN', 'CONFIRM_PLAN', 'CHOOSE_PAYMENT', 'WAITING_PAYMENT_REFERENCE', 'WAITING_REFERENCE', 'PAYMENT_REFERENCE'].includes(String(session.state || '').toUpperCase())) {
+    setWhatsAppBotSession(cleanPhone, null);
+    await sendWhatsAppBotMessage(cleanPhone, '✅ Achat annulé. Aucun nouvel abonnement n’a été créé. Envoie *MENU* pour recommencer quand tu veux.');
+    return true;
+  }
+  if (['annuler', 'cancel'].includes(normalized) && session && /PAYMENT_PENDING|WAITING_ADMIN|VERIFYING_PAYMENT/.test(String(session.state || '').toUpperCase())) {
+    const referenceAlreadySent = Boolean(session.transactionReference);
+    if (referenceAlreadySent) {
+      await sendWhatsAppBotMessage(cleanPhone,
+        'ℹ️ Référence déjà transmise : vérification en cours. Contacte le support pour toute correction.\n\n' + botHelpText(cleanPhone));
+      return true;
+    }
+
+    // Avant réception d'une référence, le client peut annuler la commande en attente.
+    const orders = readSubscriptionOrders();
+    const pendingOrder = session.orderId ? orders[session.orderId] : null;
+    if (pendingOrder && !pendingOrder.transactionReference) {
+      pendingOrder.status = 'CANCELLED';
+      pendingOrder.cancelledAt = Date.now();
+      writeSubscriptionOrders(orders);
+    }
+    setWhatsAppBotSession(cleanPhone, null);
+    await sendWhatsAppBotMessage(cleanPhone,
+      '✅ Commande annulée. Tu peux recommencer avec *MENU*.\n\n' + botHelpText(cleanPhone));
+    return true;
+  }
+
+  // If the old session is in a completed state but the account is still active,
+  // Continue to use the current account state for subscription bookkeeping;
+  // all customer-facing replies now use only MENU and ACHETER as commands.
+
+  // ESSAI is strictly one-time and only available to a phone number with no prior account history.
+  if (['essai', 'essai gratuit', 'activer essai', 'activer mon essai'].includes(normalized)) {
+    const users = readUsers();
+    const user = users[cleanPhone] || botUser;
+    if (user.trialOfferEligible !== true || user.trialStartedAt || user.trialClaimedAt || user.subscriptionRevokedAt || Number(user.subscriptionUntil || 0) > Date.now() || (Array.isArray(user.subscriptionQueue) && user.subscriptionQueue.some(item => item && item.status === 'PAID'))) {
+      await sendWhatsAppBotMessage(cleanPhone, '❌ *Essai gratuit indisponible.*\n\nCette offre est réservée aux numéros qui n’ont jamais eu de compte ou d’abonnement MIABE STATUS HD. Elle ne peut être activée qu’une seule fois. Envoie *MENU* pour voir les offres payantes.');
+      return true;
+    }
+    const now = Date.now();
+    user.trialStartedAt = now;
+    user.trialClaimedAt = now;
+    user.trialUntil = now + 3 * 24 * 60 * 60 * 1000;
+    user.trialOfferEligible = false;
+    user.trialActivationSource = 'WHATSAPP_COMMAND';
+    users[cleanPhone] = user;
+    writeUsers(users);
+    setWhatsAppBotSession(cleanPhone, { state: 'TRIAL_ACTIVE', trialUntil: user.trialUntil });
+    await sendWhatsAppBotMessage(cleanPhone, '🎉 *Ton essai gratuit de 3 jours est activé !*\n\nTu peux maintenant utiliser MIABE STATUS HD jusqu’au *' + botFormatDate(user.trialUntil) + '* inclus.\n\nEnvoie *TUTO* pour apprendre à envoyer tes photos/vidéos ou *MENU* pour voir les abonnements.');
+    return true;
+  }
+
+  // Account status command: show the sender their own subscription and current offer.
+  if (['mon compte', 'compte', 'abonnement', 'mon abonnement', 'offre', 'mon offre'].includes(normalized)) {
+    const users = readUsers();
+    const user = users[cleanPhone] || botUser;
+    const access = accountAccess(user);
+    const now = Date.now();
+    const queue = Array.isArray(user.subscriptionQueue) ? user.subscriptionQueue : [];
+    const activePaid = queue
+      .filter(item => item && item.status === 'PAID' && Number(item.startsAt || 0) <= now && Number(item.endsAt || 0) > now)
+      .sort((a, b) => Number(b.endsAt || 0) - Number(a.endsAt || 0))[0];
+    const nextPaid = queue
+      .filter(item => item && item.status === 'PAID' && Number(item.startsAt || 0) > now && Number(item.endsAt || 0) > now)
+      .sort((a, b) => Number(a.startsAt || 0) - Number(b.startsAt || 0))[0];
+    let statusLabel = '❌ Aucun abonnement actif';
+    if (access.status === 'REVOKED') statusLabel = '⛔ Accès suspendu';
+    else if (activePaid || (access.status === 'SUBSCRIBED' && access.access)) statusLabel = '✅ Abonnement actif';
+    else if (access.status === 'TRIAL' && access.access) statusLabel = '🆓 Essai gratuit actif';
+    else if (nextPaid) statusLabel = '⏳ Abonnement payé, en attente de démarrage';
+
+    const currentOffer = activePaid?.label || (access.status === 'SUBSCRIBED' ? (user.currentPlanLabel || user.subscriptionLabel || 'Abonnement actif') : (access.status === 'TRIAL' && access.access ? 'Essai gratuit' : (nextPaid?.label || 'Aucune offre en cours')));
+    const expiry = access.until ? botFormatDate(access.until) : (nextPaid ? `Démarre le ${botFormatDate(nextPaid.startsAt)}` : '—');
+    const message = '👤 *MON COMPTE MIABE STATUS HD*\n\n' +
+      `📱 Numéro : ${cleanPhone}\n` +
+      `📌 Statut : ${statusLabel}\n` +
+      `📦 Offre en cours : ${currentOffer}\n` +
+      `📅 Expiration : ${expiry}\n\n` +
+      (nextPaid && activePaid ? `🔜 Offre suivante : ${nextPaid.label || nextPaid.plan} (dès le ${botFormatDate(nextPaid.startsAt)})\n\n` : '') +
+      'Pour renouveler ou changer d’offre, envoie *ACHETER*. Pour revoir les offres, envoie *MENU*.';
+    await sendWhatsAppBotMessage(cleanPhone, message);
+    return true;
+  }
+
+  // Public help and tutorial commands work at any point in the conversation.
+  if (['tuto', 'tutoriel', 'guide'].includes(normalized)) {
+    await sendWhatsAppBotMessage(cleanPhone, botTutorialText());
+    return true;
+  }
+  if (['aide', 'commandes', 'help', 'start', 'commencer'].includes(normalized)) {
+    await sendWhatsAppBotMessage(cleanPhone, botHelpText(cleanPhone));
+    return true;
+  }
+
+  // Les salutations affichent les commandes, même si un paiement est en attente.
+  if (/^(yo|salut|bonjour|bonsoir|coucou|hey|hi|hello|wesh|bjr|bsr)[!. ]*$/i.test(String(text || '').trim())) {
+    await sendWhatsAppBotMessage(cleanPhone, botHelpText(cleanPhone));
+    return true;
+  }
+
+  // MENU displays offers; ACHETER starts the purchase flow.
+  if (normalized === 'menu') {
+    setWhatsAppBotSession(cleanPhone, { state: 'CHOOSE_PLAN' });
+    await sendWhatsAppBotMessage(cleanPhone, botOfferText());
+    return true;
+  }
+
+  if (WHATSAPP_BOT_BUY_KEYWORDS.has(normalized)) {
+    setWhatsAppBotSession(cleanPhone, { state: 'CHOOSE_PLAN' });
+    await sendWhatsAppBotMessage(cleanPhone,
+      '🛒 *Achat d’abonnement*\n\n' +
+      'Choisis la formule souhaitée en répondant par *1*, *2* ou *3*.\n\n' +
+      botPlanChoicesText()
+    );
+    return true;
+  }
+
+  // Welcome only on the first inbound contact with the bot. ensureBotUser()
+  // records lastWhatsAppBotAt on the first message, so the contact is already
+  // recognized immediately; no purchase is required. Later unknown messages
+  // receive the command guide instead of repeating the welcome indefinitely.
+  if (!session) {
+    if (isNewBotContact && botUser?.trialOfferEligible === true) {
+      await sendWhatsAppBotMessage(cleanPhone, botTrialPromptText());
+    } else if (isNewBotContact) {
+      await sendWhatsAppBotMessage(cleanPhone, botWelcomeText());
+    } else {
+      await sendWhatsAppBotMessage(cleanPhone, botHelpText(cleanPhone));
+    }
+    return true;
+  }
+
+  if (session.state === 'CHOOSE_PLAN') {
+    const planKey = normalized === '1' ? '1m' : normalized === '2' ? '6m' : normalized === '3' ? '12m' : null;
+    if (!planKey) {
+      await sendWhatsAppBotMessage(cleanPhone, 'Réponse non reconnue. Réponds *1*, *2* ou *3*. Écris *ANNULER* pour quitter.\n\n' + botPlanChoicesText());
+      return true;
+    }
+
+    setWhatsAppBotSession(cleanPhone, { state: 'CHOOSE_PAYMENT', plan: planKey });
+    await sendWhatsAppBotMessage(cleanPhone, botPaymentMethodText(planKey));
+    return true;
+  }
+
+  if (session.state === 'CONFIRM_PLAN') {
+    if (['non', 'no', 'annuler', 'cancel'].includes(normalized)) {
+      setWhatsAppBotSession(cleanPhone, { state: 'CHOOSE_PLAN' });
+      await sendWhatsAppBotMessage(cleanPhone, botPlanChoicesText());
+      return true;
+    }
+
+    if (!['oui', 'yes', 'ok', 'confirmer', 'confirme', '1'].includes(normalized)) {
+      await sendWhatsAppBotMessage(cleanPhone,
+        '🤔 Réponse non reconnue.\n\n' +
+        '➡️ Pour cette étape : réponds *OUI* pour confirmer l’offre, ou *NON* pour revenir aux offres.\n\n' +
+        'Envoie *MENU* pour voir les offres ou *ACHETER* pour reprendre un achat.\n\n' + botHelpText(cleanPhone)
+      );
+      return true;
+    }
+
+    setWhatsAppBotSession(cleanPhone, { state:'CHOOSE_PAYMENT', plan:session.plan });
+    await sendWhatsAppBotMessage(cleanPhone, botPaymentMethodText(session.plan));
+    return true;
+  }
+
+  if (session.state === 'CHOOSE_PAYMENT') {
+    if (['non', 'no', 'annuler', 'cancel', 'menu', 'offre', 'offres'].includes(normalized)) {
+      setWhatsAppBotSession(cleanPhone, { state: 'CHOOSE_PLAN' });
+      await sendWhatsAppBotMessage(cleanPhone, botPlanChoicesText());
+      return true;
+    }
+
+    const paymentMethod = normalized === '1' || normalized.includes('moov')
+      ? 'MOOV_MONEY'
+      : normalized === '2' || normalized.includes('mixx') || normalized.includes('yas')
+        ? 'MIXX_BY_YAS'
+        : null;
+
+    if (!paymentMethod) {
+      await sendWhatsAppBotMessage(cleanPhone, 'Réponse non reconnue. Choisis *1* pour *MOOV MONEY* ou *2* pour *MIXX BY YAS*.\n\n' + botHelpText(cleanPhone));
+      return true;
+    }
+
+    try {
+      const result = await createWhatsAppBotPayment(cleanPhone, session.plan, paymentMethod);
+      await sendWhatsAppBotPaymentLink(cleanPhone, null, result.order.plan, result.order.id, result.order.paymentMethod);
+      // L'admin ne reçoit la commande qu'après réception de la référence de paiement.
+    } catch (err) {
+      setWhatsAppBotSession(cleanPhone, { state: 'CHOOSE_PAYMENT', plan: session.plan });
+      await sendWhatsAppBotMessage(cleanPhone, `Impossible d'enregistrer la commande pour le moment.\n\n${err.message}\n\n` + botPaymentMethodText(session.plan));
+    }
+    return true;
+  }
+
+  if (session.state === 'PAYMENT_PENDING') {
+    if (['menu', 'offre', 'offres', 'abonnement', 'acheter', 'restart'].includes(normalized)) {
+      setWhatsAppBotSession(cleanPhone, { state: 'CHOOSE_PLAN' });
+      await sendWhatsAppBotMessage(cleanPhone, botPlanChoicesText());
+      return true;
+    }
+
+    const referenceMatch = String(text || '').trim().match(/^ref\s+(\d{10})$/i);
+    if (referenceMatch) {
+      const orders = readSubscriptionOrders();
+      const refOrder = session.orderId ? orders[session.orderId] : null;
+      if (!refOrder) {
+        await sendWhatsAppBotMessage(cleanPhone, 'Commande introuvable. Envoie MENU pour recommencer.');
+        return true;
+      }
+      refOrder.transactionReference = referenceMatch[1];
+      refOrder.referenceReceivedAt = Date.now();
+      refOrder.status = refOrder.status === 'ACTIVATED' ? 'ACTIVATED' : 'PENDING';
+      writeSubscriptionOrders(orders);
+      setWhatsAppBotSession(cleanPhone, { ...session, state: 'PAYMENT_PENDING', transactionReference: referenceMatch[1] });
+      await notifyAdminWhatsAppOrder(refOrder);
+      await sendWhatsAppBotMessage(cleanPhone, 'Référence reçue. Le paiement sera vérifié avant l’activation de ton abonnement.');
+      return true;
+    }
+
+    // Toute réponse invalide pendant l'attente de paiement rappelle la syntaxe exacte,
+    // propose ANNULER, puis affiche immédiatement les commandes disponibles.
+    await sendWhatsAppBotMessage(cleanPhone,
+      '⚠️ Pour envoyer ta référence, utilise exactement : *Ref 1234567890* (10 chiffres).\n' +
+      'Pour annuler cette commande, envoie *ANNULER*.\n\n' +
+      botHelpText(cleanPhone));
+    return true;
+  }
+
+  if (session.state === 'COMPLETED') {
+    await sendWhatsAppBotMessage(cleanPhone, botHelpText(cleanPhone));
+    return true;
+  }
+
+  setWhatsAppBotSession(cleanPhone, { state: 'CHOOSE_PLAN' });
+  await sendWhatsAppBotMessage(cleanPhone, botOfferText());
+  return true;
+}
+
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false });
 const AUTH_CODE_TTL_MS = 10 * 60 * 1000;
+
+// ========================
+// WHATSAPP SUBSCRIPTION LINK
+// ========================
+app.post('/api/subscription/whatsapp-link', authLimiter, (req,res) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error:'Authentification WhatsApp requise.', authenticationRequired:true });
+
+  const planKey = String(req.body?.plan || '').trim().toLowerCase();
+  const plan = subscriptionPlan(planKey);
+  if (!plan || !SUBSCRIPTION_PLANS[planKey]) return res.status(400).json({ error:'Offre d’abonnement invalide.' });
+
+  const relayNumber = String(process.env.WHATSAPP_BUSINESS_NUMBER || '').replace(/\D/g, '');
+  if (!relayNumber) return res.status(503).json({ error:'Le numéro WhatsApp relais n’est pas configuré.' });
+
+  ensureBotUser(user.phone, user.userId || '');
+  const waMessage = `MIABE STATUS HD — ABONNEMENT ${plan.label.toUpperCase()}`;
+  const waLink = `https://wa.me/${relayNumber}?text=${encodeURIComponent(waMessage)}`;
+  return res.json({ ok:true, plan:planKey, planLabel:plan.label, amount:plan.amount, waLink });
+});
+
+// ========================
+// SUBSCRIPTION DATE SAFETY
+// ========================
+// Subscription plans are limited to 12 months. Dates several years in the
+// future are treated as corrupted legacy data and are never used as an active
+// expiration date.
+
+// ========================
+// ADMIN MANUAL SUBSCRIPTIONS
+// ========================
+// Administration ouverte sur demande du propriétaire : aucun mot de passe requis.
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD ?? '').trim();
+if (ADMIN_PASSWORD) {
+  console.log(`✓ ADMIN_PASSWORD chargé : panneau admin disponible (source .env: ${loadedEnvPath || 'non détecté'}, longueur ${ADMIN_PASSWORD.length}).`);
+} else {
+  console.warn('⚠ ADMIN_PASSWORD absent : le panneau admin restera verrouillé jusqu’à sa configuration dans .env.');
+}
+const ADMIN_SESSION_COOKIE = 'miabe_admin_session';
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const adminLoginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false });
+
+function adminPasswordMatches(value) {
+  if (!ADMIN_PASSWORD) return false;
+  const supplied = Buffer.from(String(value ?? '').trim(), 'utf8');
+  const expected = Buffer.from(ADMIN_PASSWORD, 'utf8');
+  return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+}
+
+function setAdminSessionCookie(req, res, token) {
+  const secure = isHttpsRequest(req);
+  const cookie = `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(token)}; Max-Age=${Math.floor(ADMIN_SESSION_TTL_MS / 1000)}; Path=/; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`;
+  if (typeof res.append === 'function') res.append('Set-Cookie', cookie);
+  else res.setHeader('Set-Cookie', cookie);
+}
+
+function clearAdminSessionCookie(req, res) {
+  const secure = isHttpsRequest(req);
+  const cookie = `${ADMIN_SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`;
+  if (typeof res.append === 'function') res.append('Set-Cookie', cookie);
+  else res.setHeader('Set-Cookie', cookie);
+}
+
+function getAdminSession(req) {
+  if (!ADMIN_PASSWORD) return null;
+  const token = parseCookie(req, ADMIN_SESSION_COOKIE);
+  if (!token) return null;
+  const sessions = readAdminSessions();
+  const session = sessions[token];
+  if (!session || Number(session.expiresAt || 0) < Date.now()) {
+    if (session) { delete sessions[token]; writeAdminSessions(sessions); }
+    return null;
+  }
+  return { token, ...session };
+}
+
+function requireAdmin(req, res, next) {
+  if (!ADMIN_PASSWORD) {
+    return res.status(503).json({ error: 'Panneau admin non configuré : définis ADMIN_PASSWORD dans le fichier .env puis redémarre le serveur.' });
+  }
+  const session = getAdminSession(req);
+  if (!session) {
+    clearAdminSessionCookie(req, res);
+    return res.status(401).json({ error: 'Session administrateur expirée ou absente. Connecte-toi à nouveau.' });
+  }
+  req.adminSession = session;
+  next();
+}
+
+function createAdminSession(req, res) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const csrfToken = crypto.randomBytes(24).toString('hex');
+  const sessions = readAdminSessions();
+  const now = Date.now();
+  sessions[token] = { createdAt: now, expiresAt: now + ADMIN_SESSION_TTL_MS, csrfToken };
+  writeAdminSessions(sessions);
+  setAdminSessionCookie(req, res, token);
+  return { csrfToken, expiresAt: now + ADMIN_SESSION_TTL_MS };
+}
+
+function cleanupAdminSessions() {
+  const sessions = readAdminSessions();
+  const now = Date.now();
+  let changed = false;
+  for (const [token, session] of Object.entries(sessions)) {
+    if (!session || Number(session.expiresAt || 0) < now) {
+      delete sessions[token];
+      changed = true;
+    }
+  }
+  if (changed) writeAdminSessions(sessions);
+}
 function normalizePhone(v) { return String(v || '').replace(/[^0-9+]/g, '').replace(/^00/, '+'); }
 function generateAuthCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -248,6 +1479,14 @@ function getPublicSiteUrl(req) {
     try {
       const parsed = new URL(configuredRaw);
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        // Local MIABE STATUS HD runs on Express HTTP (normally :3000).
+        // Never create https://localhost:3000/... links: that produces
+        // ERR_SSL_PROTOCOL_ERROR because there is no TLS server locally.
+        const localHosts = new Set(['localhost', '127.0.0.1', '::1']);
+        if (localHosts.has(parsed.hostname)) {
+          parsed.protocol = 'http:';
+          return parsed.toString().replace(/\/$/, '');
+        }
         return configuredRaw;
       }
     } catch (_) {
@@ -440,15 +1679,50 @@ function getAuthUser(req) {
 }
 function syncSubscriptionQueue(user) {
   if (!user) return user;
+
   const now = Date.now();
+  const MAX_SUBSCRIPTION_HORIZON_MS = 5 * 365 * 24 * 60 * 60 * 1000;
+  const maxAllowedUntil = now + MAX_SUBSCRIPTION_HORIZON_MS;
   const queue = Array.isArray(user.subscriptionQueue) ? user.subscriptionQueue : [];
+
   let changed = false;
   let activeUntil = Number(user.subscriptionUntil || 0);
 
+  // An administrator revocation is authoritative: never rebuild paid access
+  // from queued PAID records after a fraud/security revocation.
+  if (user.subscriptionRevokedAt) {
+    if (activeUntil !== 0) {
+      user.subscriptionUntil = 0;
+      activeUntil = 0;
+      changed = true;
+    }
+    if (user.trialUntil && user.trialUntil > now) {
+      user.trialUntil = 0;
+      changed = true;
+    }
+  }
+
+  // Reject implausibly distant legacy dates while allowing stacked renewals.
+  if (activeUntil > maxAllowedUntil) {
+    activeUntil = 0;
+    user.subscriptionUntil = 0;
+    changed = true;
+  }
+
   for (const item of queue) {
     if (!item || item.status !== 'PAID') continue;
+
     const startsAt = Number(item.startsAt || 0);
     const endsAt = Number(item.endsAt || 0);
+
+    // Ignore obviously corrupted future entries (for example 2032).
+    if (endsAt > maxAllowedUntil) {
+      item.status = 'INVALID';
+      item.invalidatedAt = now;
+      changed = true;
+      continue;
+    }
+
     if (startsAt > 0 && startsAt <= now && endsAt > activeUntil) {
       activeUntil = endsAt;
       changed = true;
@@ -457,7 +1731,9 @@ function syncSubscriptionQueue(user) {
 
   if (activeUntil !== Number(user.subscriptionUntil || 0)) {
     user.subscriptionUntil = activeUntil;
-    user.subscriptionStartedAt = Number(user.subscriptionStartedAt || now);
+    user.subscriptionStartedAt = activeUntil > 0
+      ? Number(user.subscriptionStartedAt || now)
+      : 0;
     changed = true;
   }
 
@@ -466,6 +1742,7 @@ function syncSubscriptionQueue(user) {
     users[normalizePhone(user.phone)] = user;
     writeUsers(users);
   }
+
   return user;
 }
 
@@ -473,7 +1750,9 @@ function accountAccess(user) {
   if (!user) return { authenticated:false, access:false, status:'SIGNED_OUT', hasPaidSubscription:false };
   user = syncSubscriptionQueue(user);
   const now=Date.now();
+  const revoked = Boolean(user.subscriptionRevokedAt);
   const base = {
+    revoked,
     authenticated:true,
     phone:user.phone || null,
     phoneDisplay:formatWhatsAppPhone(user.phone),
@@ -481,11 +1760,18 @@ function accountAccess(user) {
     hasPaidSubscription:hasPaidSubscription(user),
     queuedSubscriptions:Array.isArray(user.subscriptionQueue) ? user.subscriptionQueue.filter(x => x && x.status === 'PAID').map(x => ({ plan:x.plan, label:x.label, startsAt:x.startsAt, endsAt:x.endsAt })) : []
   };
-  if (user.subscriptionUntil && user.subscriptionUntil > now) return { ...base, access:true, status:'SUBSCRIBED', until:user.subscriptionUntil };
-  if (user.trialUntil && user.trialUntil > now) return { ...base, access:true, status:'TRIAL', until:user.trialUntil };
+  if (revoked) {
+    return { ...base, access:false, status:'REVOKED', until:0, expiresAt:0 };
+  }
+  if (user.subscriptionUntil && user.subscriptionUntil > now) {
+    return { ...base, access:true, status:'SUBSCRIBED', until:user.subscriptionUntil, expiresAt:user.subscriptionUntil };
+  }
+  if (user.trialUntil && user.trialUntil > now) {
+    return { ...base, access:true, status:'TRIAL', until:user.trialUntil, expiresAt:user.trialUntil };
+  }
   // A paid subscription can be queued after an expired trial/account. It does
   // not grant access before its start date, but the UI still knows a paid plan exists.
-  return { ...base, access:false, status:'EXPIRED' };
+  return { ...base, access:false, status:'EXPIRED', until:0, expiresAt:0 };
 }
 
 // ========================
@@ -598,9 +1884,11 @@ function activateTrialForAuth(visitorId, phone, userId) {
   user.authenticatedAt = now;
   // Never restart an existing trial/subscription. Only the first AUTH
   // activation can start the free trial.
-  if (!user.subscriptionUntil && !user.trialUntil) {
+  if (!existingKey && !user.subscriptionUntil && !user.trialUntil && !user.trialStartedAt && !user.trialClaimedAt && !user.subscriptionRevokedAt) {
     user.trialUntil = now + TRIAL_DAYS * 86400000;
     user.trialStartedAt = now;
+    user.trialClaimedAt = now;
+    user.trialOfferEligible = false;
   }
 
   users[cleanPhone] = user;
@@ -660,6 +1948,9 @@ app.post('/api/auth/verify-code', authLimiter, (req,res) => {
 });
 
 app.get('/api/auth/me',(req,res)=>{
+  res.set('Cache-Control','no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.set('Pragma','no-cache');
+  res.set('Expires','0');
   const user=getAuthUser(req);
   if (user) return res.json({ phone:user.phone, ...accountAccess(user) });
 
@@ -754,30 +2045,86 @@ app.get('/api/auth/challenge-status',(req,res)=>{
   });
 });
 
-// Exchange the personal account link for a normal authenticated session.
-// The slug is a random, stable bearer credential unique to the WhatsApp account.
-// It is NOT the session token and changing one character makes it invalid.
-// Server-side trial/subscription checks still apply after the session is created.
+// PERSONAL ACCOUNT LINK SECURITY
+// IMPORTANT: /a/:slug is NEVER an authentication endpoint.
+// The slug only identifies which WhatsApp account is requesting access.
+// It creates a short-lived, HttpOnly verification attempt in THIS browser.
+// A normal authenticated session is created only after the owner sends the
+// AUTH-XXXXXX code from the WhatsApp number attached to the link.
 app.get('/a/:slug', authLimiter, (req,res) => {
   const slug = String(req.params.slug || '').trim();
   const user = getUserFromPersonalAccountSlug(slug);
   if (!user) return res.status(404).send('Lien personnel invalide.');
 
-  createSessionForUser(req, res, user.phone);
+  // If this browser is already authenticated as the same account, do not
+  // disturb its existing session. The link itself still cannot create one.
+  const existingAuth = getAuthUser(req);
+  if (existingAuth && normalizePhone(existingAuth.phone) === normalizePhone(user.phone)) {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    return res.redirect(302, '/');
+  }
+
+  const attemptId = crypto.randomBytes(24).toString('hex');
+  const attempts = readAccountLinkAttempts();
+  const now = Date.now();
+
+  // Remove expired attempts so this store cannot grow forever.
+  for (const [id, attempt] of Object.entries(attempts)) {
+    if (!attempt || Number(attempt.expiresAt || 0) < now) delete attempts[id];
+  }
+
+  const visitorId = ensureVisitor(req, res);
+  attempts[attemptId] = {
+    phone: normalizePhone(user.phone),
+    visitorId,
+    createdAt: now,
+    expiresAt: now + ACCOUNT_LINK_ATTEMPT_TTL_MS,
+  };
+  writeAccountLinkAttempts(attempts);
+  setAccountLinkAttemptCookie(req, res, attemptId);
+
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
   return res.redirect(302, '/');
 });
 
 // Backward-compatible API endpoint for old #account= links.
+// The legacy token is accepted only to START the same WhatsApp verification
+// flow. It NEVER creates an authenticated session and NEVER returns a bearer token.
 app.get('/api/account-link/exchange', authLimiter, (req,res)=>{
   const token = String(req.query.token || '').trim();
   const user = getUserFromPersonalAccountLink(token);
   if (!user) return res.status(401).json({ error:'Lien personnel invalide ou expiré.' });
 
-  const sessionToken = createSessionForUser(req, res, user.phone);
-  return res.json({ ok:true, token:sessionToken, phone:user.phone, ...accountAccess(user) });
+  const existingAuth = getAuthUser(req);
+  if (existingAuth && normalizePhone(existingAuth.phone) === normalizePhone(user.phone)) {
+    return res.json({ ok:true, authenticated:true, phone:user.phone, ...accountAccess(existingAuth) });
+  }
+
+  const attemptId = crypto.randomBytes(24).toString('hex');
+  const attempts = readAccountLinkAttempts();
+  const now = Date.now();
+  for (const [id, attempt] of Object.entries(attempts)) {
+    if (!attempt || Number(attempt.expiresAt || 0) < now) delete attempts[id];
+  }
+
+  const visitorId = ensureVisitor(req, res);
+  attempts[attemptId] = {
+    phone: normalizePhone(user.phone),
+    visitorId,
+    createdAt: now,
+    expiresAt: now + ACCOUNT_LINK_ATTEMPT_TTL_MS,
+  };
+  writeAccountLinkAttempts(attempts);
+  setAccountLinkAttemptCookie(req, res, attemptId);
+
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-  res.json({ ok:true, requiresWhatsApp:true, ...accountAccess(user) });
+  return res.json({
+    ok:true,
+    authenticated:false,
+    requiresWhatsApp:true,
+    status:'ACCOUNT_LINK_VERIFICATION_REQUIRED',
+    phone:user.phone,
+  });
 });
 
 app.post('/api/auth/logout', (req,res)=>{
@@ -795,136 +2142,6 @@ app.post('/api/auth/logout', (req,res)=>{
   res.json({ ok:true });
 });
 
-app.post('/api/subscription/softpay/order', authLimiter, (req,res)=>{
-  const user=getAuthUser(req);
-  if(!user) return res.status(401).json({error:'Connexion requise.', authenticationRequired:true});
-  if(!CARTFLOX_ENABLED) {
-    return res.status(503).json({error:'Le paiement SoftPay n’est pas encore configuré sur le serveur.'});
-  }
-
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const requestedPlan = String(
-    body.plan || body.planId || body.subscriptionPlan || body.offer || body.id || ''
-  ).trim();
-  const amountHint = Number(body.amount || 0);
-  const planKey = requestedPlan || (amountHint === 2000 ? '1m' : amountHint === 10000 ? '6m' : amountHint === 18000 ? '12m' : '');
-  const plan = subscriptionPlan(planKey);
-  if(!plan) return res.status(400).json({error:'Offre d’abonnement invalide.', receivedPlan: requestedPlan || null});
-  const canonicalPlanKey = Object.keys(SUBSCRIPTION_PLANS).find(key => SUBSCRIPTION_PLANS[key] === plan) || planKey;
-
-  const orders = readSubscriptionOrders();
-  const orderId = `MIABE-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-  const order = {
-    id: orderId,
-    phone: normalizePhone(user.phone),
-    plan: canonicalPlanKey,
-    label: plan.label,
-    amount: plan.amount,
-    days: plan.days,
-    status: 'PENDING',
-    paymentMode: 'SOFTPAY',
-    createdAt: Date.now(),
-  };
-
-  orders[orderId] = order;
-  writeSubscriptionOrders(orders);
-
-  return res.json({
-    ok:true,
-    orderId,
-    amount:plan.amount,
-    currency:'XOF',
-    plan:canonicalPlanKey,
-    planLabel:plan.label,
-    publicKey:CARTFLOX_PUBLIC_KEY,
-    country:'tg'
-  });
-});
-
-app.post('/api/subscription/momo/init', authLimiter, async (req,res)=>{
-  const user=getAuthUser(req);
-  if(!user) return res.status(401).json({error:'Connexion requise.', authenticationRequired:true});
-  if(!CARTFLOX_ENABLED) return res.status(503).json({error:'Le paiement n’est pas encore configuré sur le serveur.'});
-
-  const planKey = String(req.body?.plan || '').trim();
-  const plan = subscriptionPlan(planKey);
-  if(!plan) return res.status(400).json({error:'Offre d’abonnement invalide.'});
-
-  const orders = readSubscriptionOrders();
-  const orderId = `MIABE-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-  const baseUrl = PUBLIC_SITE_URL || getPublicSiteUrl(req);
-  const order = {
-    id: orderId,
-    phone: normalizePhone(user.phone),
-    plan: planKey,
-    label: plan.label,
-    amount: plan.amount,
-    days: plan.days,
-    status: 'PENDING',
-    createdAt: Date.now(),
-  };
-  orders[orderId] = order;
-  writeSubscriptionOrders(orders);
-
-  try {
-    const providerResponse = await axios.post(`${CARTFLOX_API_URL}/v1/checkout/sessions`, {
-      amount: plan.amount,
-      currency: 'XOF',
-      customer_phone: normalizePhone(user.phone),
-      description: `MIABE STATUS HD — ${plan.label}`,
-      success_url: `${baseUrl}/?payment=success&order=${encodeURIComponent(orderId)}`,
-      cancel_url: `${baseUrl}/?payment=cancelled&order=${encodeURIComponent(orderId)}`,
-      metadata: {
-        order_id: orderId,
-        phone: normalizePhone(user.phone),
-        plan: planKey,
-        days: plan.days,
-      },
-      merchant_name: 'MIABE STATUS HD',
-    }, {
-      headers: {
-        Authorization: `Bearer ${CARTFLOX_SECRET_KEY}`,
-        'Content-Type': 'application/json',
-        'Idempotency-Key': orderId,
-      },
-      timeout: 15000,
-      validateStatus: () => true,
-    });
-
-    const data = providerResponse.data || {};
-    if (providerResponse.status < 200 || providerResponse.status >= 300 || !data.url) {
-      delete orders[orderId];
-      writeSubscriptionOrders(orders);
-      return res.status(502).json({error:data.error || 'Impossible de créer la session de paiement.'});
-    }
-
-    order.providerSessionId = data.id || null;
-    order.providerOrderId = data.order_id || null;
-    order.providerStatus = data.status || 'pending';
-    orders[orderId] = order;
-    writeSubscriptionOrders(orders);
-
-    return res.json({ ok:true, paymentUrl:data.url, orderId, status:data.status || 'pending', plan:planKey, amount:plan.amount });
-  } catch (error) {
-    delete orders[orderId];
-    writeSubscriptionOrders(orders);
-    console.error('Cartflox session error:', error?.message || error);
-    return res.status(502).json({error:'Impossible de contacter le service de paiement pour le moment.'});
-  }
-});
-
-function verifyCartfloxWebhook(rawBody, headers, secret) {
-  const timestamp = String(headers['x-afriflow-timestamp'] || '').trim();
-  const signatureHeader = String(headers['x-afriflow-signature'] || '');
-  const signature = signatureHeader.split(',').find(part => part.trim().startsWith('v1='))?.trim().slice(3) || '';
-  if (!timestamp || !signature || !rawBody || !secret) return false;
-  const ts = Number(timestamp);
-  if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > 300) return false;
-  const expected = crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');
-  if (expected.length !== signature.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
-}
-
 function applyPaidSubscription(order) {
   const users = readUsers();
   const phone = normalizePhone(order.phone);
@@ -932,11 +2149,28 @@ function applyPaidSubscription(order) {
   if (!user) return false;
 
   const now = Date.now();
+  const MAX_SUBSCRIPTION_HORIZON_MS = 5 * 365 * 24 * 60 * 60 * 1000;
   const queue = Array.isArray(user.subscriptionQueue) ? user.subscriptionQueue : [];
-  let startAt = Math.max(now, Number(user.subscriptionUntil || 0), Number(user.trialUntil || 0));
-  for (const item of queue) {
-    if (item && item.status === 'PAID') startAt = Math.max(startAt, Number(item.endsAt || 0));
+
+  // A paid subscription starts immediately when it is activated.
+  // The free trial never delays a paid subscription.
+  //
+  // Cumulate the new paid period after the latest legitimate paid period,
+  // while ignoring obviously corrupted legacy dates far in the future.
+  let currentPaidUntil = Number(user.subscriptionUntil || 0);
+  if (currentPaidUntil > now + MAX_SUBSCRIPTION_HORIZON_MS) {
+    currentPaidUntil = 0;
+    user.subscriptionUntil = 0;
   }
+  for (const item of queue) {
+    if (!item || item.status !== 'PAID' || item.orderId === order.id) continue;
+    const itemEnd = Number(item.endsAt || 0);
+    if (itemEnd > now && itemEnd <= now + MAX_SUBSCRIPTION_HORIZON_MS) {
+      currentPaidUntil = Math.max(currentPaidUntil, itemEnd);
+    }
+  }
+
+  const startAt = Math.max(now, currentPaidUntil);
   const endsAt = startAt + Number(order.days) * 86400000;
 
   const existing = queue.find(item => item && item.orderId === order.id);
@@ -945,11 +2179,21 @@ function applyPaidSubscription(order) {
   }
   user.subscriptionQueue = queue;
 
-  // If payment starts immediately, activate it now. If trial/current premium is
-  // still active, leave it queued so the current period is never shortened.
+  // A new legitimate paid activation starts a fresh subscription cycle.
+  // Clear a previous administrator revocation so the renewed account can access
+  // the service again. The revocation remains in historical order metadata.
+  delete user.subscriptionRevokedAt;
+  delete user.subscriptionRevokedBy;
+  delete user.subscriptionRevocationReason;
+  delete user.subscriptionCanceledAt;
+  delete user.subscriptionCanceledBy;
+
+  // Paid access becomes the source of truth immediately. The old trial date
+  // is kept only as historical data; it no longer controls the account UI.
   if (startAt <= now) {
-    user.subscriptionUntil = Math.max(Number(user.subscriptionUntil || 0), endsAt);
-    user.subscriptionStartedAt = Number(user.subscriptionStartedAt || now);
+    user.subscriptionUntil = endsAt;
+    user.subscriptionStartedAt = now;
+    user.lastPaidSubscriptionAt = now;
   }
 
   users[phone] = user;
@@ -957,40 +2201,7 @@ function applyPaidSubscription(order) {
   return true;
 }
 
-app.post('/api/subscription/momo/webhook', (req,res)=>{
-  const rawBody = Buffer.isBuffer(req.rawBody) ? req.rawBody.toString('utf8') : '';
-  if (!verifyCartfloxWebhook(rawBody, req.headers, CARTFLOX_SECRET_KEY)) {
-    return res.status(400).send('signature invalide');
-  }
 
-  let event;
-  try { event = JSON.parse(rawBody); } catch (_) { return res.status(400).send('payload invalide'); }
-
-  if (event.event === 'payment.completed') {
-    const data = event.data || {};
-    const metadata = data.metadata || {};
-    const orderId = String(metadata.order_id || '').trim();
-    if (orderId) {
-      const orders = readSubscriptionOrders();
-      const order = orders[orderId];
-      if (order && order.status !== 'PAID') {
-        const receivedAmount = Number(data.amount ?? event.amount ?? order.amount);
-        if (receivedAmount !== Number(order.amount)) {
-          console.warn(`Cartflox amount mismatch for ${orderId}: expected ${order.amount}, received ${receivedAmount}`);
-        } else {
-          order.status = 'PAID';
-          order.paidAt = Date.now();
-          order.providerStatus = data.status || 'completed';
-          orders[orderId] = order;
-          writeSubscriptionOrders(orders);
-          applyPaidSubscription(order);
-        }
-      }
-    }
-  }
-
-  return res.sendStatus(200);
-});
 
 
 if (!ffmpegStatic) {
@@ -1023,6 +2234,348 @@ app.use(cors({
   methods: ['GET', 'POST'],
   credentials: true
 }));
+// ========================
+// ADMIN PANEL — served by the existing public/index.html
+// ========================
+app.get('/admin', (req, res) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+
+app.post('/api/admin/login', adminLoginLimiter, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!ADMIN_PASSWORD) {
+    return res.status(503).json({ error: 'ADMIN_PASSWORD n’est pas configuré dans le fichier .env. Ajoute un mot de passe administrateur puis redémarre le serveur.' });
+  }
+  if (!adminPasswordMatches(req.body?.password)) {
+    return res.status(401).json({ error: 'Mot de passe administrateur incorrect.' });
+  }
+  const session = createAdminSession(req, res);
+  return res.json({ ok: true, ...session });
+});
+
+app.get('/api/admin/session', requireAdmin, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  return res.json({ ok: true, csrfToken: req.adminSession.csrfToken, expiresAt: req.adminSession.expiresAt });
+});
+
+app.get('/api/admin/user', requireAdmin, (req, res) => {
+  const phone = normalizePhone(req.query?.phone);
+  if (!/^\+?[1-9]\d{7,14}$/.test(phone)) return res.status(400).json({ error: 'Numéro WhatsApp invalide.' });
+  const users = readUsers();
+  const user = users[phone] || { phone, createdAt: Date.now(), trialUntil: 0, subscriptionUntil: 0 };
+  const access = accountAccess(user);
+  const daysRemaining = access.until ? Math.max(0, Math.ceil((Number(access.until) - Date.now()) / 86400000)) : 0;
+  const queue = Array.isArray(user.subscriptionQueue) ? user.subscriptionQueue.filter(x => x && x.status === 'PAID') : [];
+  const current = queue.filter(x => Number(x.startsAt || 0) <= Date.now() && Number(x.endsAt || 0) > Date.now())
+    .sort((a,b) => Number(b.endsAt || 0) - Number(a.endsAt || 0))[0] || null;
+  return res.json({
+    ok: true,
+    user: {
+      phone: user.phone,
+      userId: user.userId || null,
+      status: access.status,
+      daysRemaining,
+      plan: current?.plan || null,
+      planLabel: current?.label || null,
+      statusText: access.status === 'SUBSCRIBED'
+        ? `Abonnement actif jusqu'au ${new Date(access.until).toLocaleString('fr-FR')}`
+        : access.status === 'TRIAL'
+          ? `Essai gratuit jusqu'au ${new Date(access.until).toLocaleString('fr-FR')}`
+          : 'Aucun accès actif.',
+      expiresAt: access.until ? new Date(access.until).toLocaleString('fr-FR') : null,
+    }
+  });
+});
+
+app.post('/api/admin/subscription/activate', requireAdmin, (req, res) => {
+  const csrf = String(req.headers['x-miabe-admin-csrf'] || '');
+  if (!csrf || csrf !== req.adminSession.csrfToken) return res.status(403).json({ error: 'Requête administrateur invalide.' });
+
+  const phone = normalizePhone(req.body?.phone);
+  const planKey = String(req.body?.plan || '').trim().toLowerCase();
+  const plan = subscriptionPlan(planKey);
+  if (!/^\+?[1-9]\d{7,14}$/.test(phone)) return res.status(400).json({ error: 'Numéro WhatsApp invalide.' });
+  if (!plan || !SUBSCRIPTION_PLANS[planKey]) return res.status(400).json({ error: 'Plan d’abonnement invalide.' });
+
+  const users = readUsers();
+  // Create a minimal account record when the customer has never authenticated.
+  // The normal WhatsApp authentication will reuse this record and will not restart a trial.
+  const user = users[phone] || { phone, createdAt: Date.now(), trialUntil: 0, subscriptionUntil: 0 };
+  user.phone = phone;
+  // A new administrator-approved payment/activation explicitly restores access.
+  delete user.subscriptionRevokedAt;
+  delete user.subscriptionRevokedBy;
+  delete user.subscriptionRevocationReason;
+
+  const now = Date.now();
+  const baseUntil = subscriptionBaseUntil(user);
+  const startsAt = Math.max(baseUntil, now);
+  const endsAt = startsAt + (plan.days * 86400000);
+  const manualId = `ADMIN-${now.toString(36).toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+  if (!Array.isArray(user.subscriptionQueue)) user.subscriptionQueue = [];
+  user.subscriptionQueue.push({
+    id: manualId,
+    plan: planKey,
+    label: plan.label,
+    amount: plan.amount,
+    status: 'PAID',
+    source: 'MANUAL_ADMIN',
+    startsAt,
+    endsAt,
+    createdAt: now,
+  });
+  user.subscriptionUntil = Math.max(Number(user.subscriptionUntil || 0), endsAt);
+  user.subscriptionStartedAt = Number(user.subscriptionStartedAt || startsAt);
+  user.lastManualSubscription = { id: manualId, plan: planKey, amount: plan.amount, startsAt, endsAt, createdAt: now };
+  users[phone] = user;
+  writeUsers(users);
+
+  const expiresText = new Date(endsAt).toLocaleDateString('fr-FR');
+  const personalLink = createPersonalAccountLink(phone, req); // retained for the admin response only
+  const hadActiveSubscription = Number(user.subscriptionUntil || 0) > now;
+  const whatsappMessage =
+    (hadActiveSubscription ? '✅ Réabonnement confirmé !\n\nTon abonnement en cours a été prolongé.\n\n' : '✅ Paiement/activation confirmé !\n\nTon abonnement MIABE STATUS HD est actif.\n\n') +
+    `📦 Formule : ${plan.label}\n` +
+    `📅 Nouvelle date d’expiration : ${expiresText}\n\n` +
+    'Merci pour ta confiance !';
+  const whatsappUrl = `https://wa.me/${phone.replace(/\D/g, '')}?text=${encodeURIComponent(whatsappMessage)}`;
+
+  // Send the prepared access directly to the customer's WhatsApp when the bot is online.
+  sendWhatsAppMessage(phone, whatsappMessage).then(() => {
+    console.log(`✓ Admin subscription message sent to ${phone}`);
+  }).catch((err) => {
+    console.warn(`Admin WhatsApp send failed for ${phone}: ${err.message}`);
+  });
+
+  const access = accountAccess(user);
+  return res.json({
+    ok: true,
+    message: `Offre ${plan.label} activée pour ${phone}.`,
+    personalLink,
+    whatsappMessage,
+    whatsappUrl,
+    user: {
+      phone: user.phone,
+      status: access.status,
+      statusText: access.status === 'SUBSCRIBED'
+        ? `Abonnement actif jusqu'au ${new Date(access.until).toLocaleString('fr-FR')}`
+        : `Offre ${plan.label} préparée — expiration ${expiresText}.`,
+      expiresAt: new Date(access.until || endsAt).toLocaleString('fr-FR'),
+    }
+  });
+});
+
+app.post('/api/admin/subscription/cancel', requireAdmin, (req, res) => {
+  const csrf = String(req.headers['x-miabe-admin-csrf'] || '');
+  if (!csrf || csrf !== req.adminSession.csrfToken) {
+    return res.status(403).json({ error: 'Requête administrateur invalide.' });
+  }
+
+  const phone = normalizePhone(req.body?.phone);
+  const reason = String(req.body?.reason || 'FRAUDE').trim().slice(0, 120) || 'FRAUDE';
+  if (!/^\+?[1-9]\d{7,14}$/.test(phone)) {
+    return res.status(400).json({ error: 'Numéro WhatsApp invalide.' });
+  }
+
+  const users = readUsers();
+  const user = users[phone];
+  if (!user) return res.status(404).json({ error: 'Compte introuvable.' });
+
+  const now = Date.now();
+  const activeUntil = Number(user.subscriptionUntil || 0);
+  const paidQueue = Array.isArray(user.subscriptionQueue)
+    ? user.subscriptionQueue.filter(item => item && item.status === 'PAID')
+    : [];
+
+  if (activeUntil <= now && paidQueue.length === 0) {
+    return res.status(409).json({ error: 'Aucun abonnement payant actif à révoquer.' });
+  }
+
+  // SECURITY/FRAUD REVOCATION: invalidate every paid queue item, including
+  // future queued plans, so nothing can silently reactivate this account later.
+  user.subscriptionQueue = Array.isArray(user.subscriptionQueue)
+    ? user.subscriptionQueue.map(item => {
+        if (!item || item.status !== 'PAID') return item;
+        return { ...item, status: 'REVOKED', revokedAt: now, revokedBy: 'ADMIN', revocationReason: reason };
+      })
+    : [];
+
+  user.subscriptionUntil = 0;
+  user.subscriptionRevokedAt = now;
+  user.subscriptionRevokedBy = 'ADMIN';
+  user.subscriptionRevocationReason = reason;
+  user.subscriptionCanceledAt = now;
+  user.subscriptionCanceledBy = 'ADMIN';
+  users[phone] = user;
+  writeUsers(users);
+
+  // Invalidate existing account sessions immediately.
+  try {
+    const sessions = readAuthSessions();
+    let sessionsChanged = false;
+    for (const [token, session] of Object.entries(sessions)) {
+      if (session && normalizePhone(session.phone) === phone) {
+        delete sessions[token];
+        sessionsChanged = true;
+      }
+    }
+    if (sessionsChanged) writeAuthSessions(sessions);
+  } catch (err) {
+    console.warn('Could not invalidate customer sessions after admin revocation:', err.message);
+  }
+
+  return res.json({
+    ok: true,
+    revoked: true,
+    message: `Abonnement de ${phone} révoqué immédiatement. L’accès est coupé et les abonnements payés en file sont invalidés.`
+  });
+});
+
+app.get('/api/admin/orders', requireAdmin, (req, res) => {
+  const orders = Object.values(readSubscriptionOrders())
+    .filter(order => order && order.bot === true && order.paymentMode === 'WHATSAPP_MANUAL')
+    .sort((a,b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+    .map(order => ({
+      id: order.id,
+      phone: order.phone,
+      plan: order.plan,
+      label: order.label,
+      amount: order.amount,
+      paymentMethod: order.paymentMethod,
+      paymentNumber: order.paymentNumber,
+      status: order.status,
+      createdAt: order.createdAt,
+      paymentVerifiedAt: order.paymentVerifiedAt || null,
+      activatedAt: order.activatedAt || null
+    }));
+  res.set('Cache-Control', 'no-store');
+  return res.json({ ok:true, orders });
+});
+
+app.post('/api/admin/order/activate', requireAdmin, async (req, res) => {
+  const csrf = String(req.headers['x-miabe-admin-csrf'] || '');
+  if (!csrf || csrf !== req.adminSession.csrfToken) return res.status(403).json({ error: 'Requête administrateur invalide.' });
+
+  const orderId = String(req.body?.orderId || '').trim();
+  if (!orderId) return res.status(400).json({ error: 'Référence de commande manquante.' });
+
+  const orders = readSubscriptionOrders();
+  const order = orders[orderId];
+  if (!order || order.bot !== true) return res.status(404).json({ error: 'Commande introuvable.' });
+  if (order.status === 'PAID' || order.status === 'ACTIVATED') return res.status(409).json({ error: 'Cette commande est déjà traitée.' });
+
+  order.paymentVerifiedAt = Date.now();
+  order.status = 'PAID';
+  orders[orderId] = order;
+  writeSubscriptionOrders(orders);
+
+  try {
+    await finalizeWhatsAppBotPayment(order);
+  } catch (err) {
+    console.error(`Admin order activation failed for ${orderId}:`, err);
+    return res.status(500).json({ error: `Paiement enregistré, mais l’activation a échoué : ${err.message}` });
+  }
+
+  const refreshedOrders = readSubscriptionOrders();
+  if (refreshedOrders[orderId]) {
+    refreshedOrders[orderId].status = 'ACTIVATED';
+    refreshedOrders[orderId].activatedAt = Date.now();
+    writeSubscriptionOrders(refreshedOrders);
+  }
+
+  return res.json({ ok:true, message:`Commande ${orderId} traitée et abonnement activé. La confirmation d’abonnement a été envoyée au client sur WhatsApp.` });
+});
+
+app.get('/api/admin/users', requireAdmin, (req, res) => {
+  const users = readUsers();
+  const now = Date.now();
+  const list = Object.values(users).map(user => {
+    const access = accountAccess(user);
+    const queue = Array.isArray(user.subscriptionQueue) ? user.subscriptionQueue.filter(x => x && x.status === 'PAID') : [];
+    const current = queue.filter(x => Number(x.startsAt||0) <= now && Number(x.endsAt||0) > now).sort((a,b)=>Number(b.endsAt||0)-Number(a.endsAt||0))[0];
+    const latest = queue.slice().sort((a,b)=>Number(b.endsAt||0)-Number(a.endsAt||0))[0];
+    const item = current || latest || null;
+    return {
+      phone: user.phone || '',
+      status: access.status,
+      plan: item?.plan || null,
+      planLabel: item?.label || null,
+      subscriptionRef: item?.id || null,
+      startsAt: item?.startsAt ? new Date(item.startsAt).toLocaleString('fr-FR') : null,
+      expiresAt: access.until ? new Date(access.until).toLocaleString('fr-FR') : (item?.endsAt ? new Date(item.endsAt).toLocaleString('fr-FR') : null),
+      expiresAtTs: access.until || item?.endsAt || 0,
+      daysRemaining: access.until ? Math.max(0, Math.ceil((Number(access.until) - now) / 86400000)) : 0,
+      createdAt: user.createdAt ? new Date(user.createdAt).toLocaleString('fr-FR') : null,
+      source: item?.source || null
+    };
+  }).sort((a,b) => {
+    const rank={SUBSCRIBED:0,TRIAL:1,EXPIRED:2,SIGNED_OUT:3};
+    return (rank[a.status]??9)-(rank[b.status]??9) || String(a.phone).localeCompare(String(b.phone),'fr');
+  });
+  res.set('Cache-Control','no-store');
+  return res.json({ok:true,users:list});
+});
+
+app.get('/api/admin/overview', requireAdmin, (req, res) => {
+  const users = readUsers();
+  const orders = readSubscriptionOrders();
+  const now = Date.now();
+  let active = 0;
+  let trial = 0;
+  let expired = 0;
+  const plans = { '1m':0, '6m':0, '12m':0 };
+
+  for (const user of Object.values(users)) {
+    const access = accountAccess(user);
+    if (access.status === 'SUBSCRIBED') active++;
+    else if (access.status === 'TRIAL') trial++;
+    else if (access.status === 'EXPIRED') expired++;
+
+    const queue = Array.isArray(user.subscriptionQueue) ? user.subscriptionQueue : [];
+    const current = queue
+      .filter(x => x && x.status === 'PAID' && Number(x.startsAt || 0) <= now && Number(x.endsAt || 0) > now)
+      .sort((a,b) => Number(b.endsAt || 0) - Number(a.endsAt || 0))[0];
+    if (current?.plan && plans[current.plan] !== undefined) plans[current.plan]++;
+  }
+
+  const pendingOrders = Object.values(orders).filter(order =>
+    order && order.bot === true &&
+    order.paymentMode === 'WHATSAPP_MANUAL' &&
+    order.status !== 'PAID' &&
+    order.status !== 'ACTIVATED'
+  ).length;
+
+  res.set('Cache-Control', 'no-store');
+  return res.json({
+    ok:true,
+    users:Object.keys(users).length,
+    active,
+    trial,
+    expired,
+    plans,
+    pendingOrders,
+    dataDirectory: DATA_DIR,
+    usersFileExists: fs.existsSync(USERS_FILE)
+  });
+});
+
+app.post('/api/admin/logout', requireAdmin, (req, res) => {
+  const csrf = String(req.headers['x-miabe-admin-csrf'] || '');
+  if (!csrf || csrf !== req.adminSession.csrfToken) {
+    return res.status(403).json({ error: 'Requête administrateur invalide.' });
+  }
+  const sessions = readAdminSessions();
+  delete sessions[req.adminSession.token];
+  writeAdminSessions(sessions);
+  clearAdminSessionCookie(req, res);
+  res.set('Cache-Control', 'no-store');
+  return res.json({ ok: true });
+});
+
+
 app.use(express.static('public'));
 // Serve Bootstrap Icons fonts/CSS for the in-app editor controls.
 app.use('/vendor/bootstrap-icons', express.static(path.join(__dirname, 'node_modules/bootstrap-icons/font')));
@@ -1248,6 +2801,56 @@ function getVideoDimensions(filePath) {
   });
 }
 
+// Read source color metadata before encoding. iPhone MOV files may be HDR
+// (PQ/HLG/BT.2020); tagging them as BT.709 without tone-mapping causes washed
+// out or incorrect colors. When available, zscale+tonemap converts HDR to SDR.
+let _hdrFilterSupport = null;
+function hasHdrToneMapFilters() {
+  if (_hdrFilterSupport !== null) return _hdrFilterSupport;
+  try {
+    const output = require('child_process').execFileSync(ffmpegStatic || 'ffmpeg', ['-hide_banner', '-filters'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000,
+    });
+    _hdrFilterSupport = /\bzscale\b/.test(output) && /\btonemap\b/.test(output);
+  } catch (_) { _hdrFilterSupport = false; }
+  return _hdrFilterSupport;
+}
+
+function getVideoColorEncoding(filePath) {
+  return new Promise((resolve) => {
+    ffmpeg.ffprobe(filePath, (err, metadata) => {
+      if (err) return resolve({});
+      const v = (metadata?.streams || []).find(s => s && s.codec_type === 'video') || {};
+      const transfer = String(v.color_transfer || '').toLowerCase();
+      const primaries = String(v.color_primaries || '').toLowerCase();
+      const matrix = String(v.color_space || '').toLowerCase();
+      const isHdr = ['smpte2084', 'arib-std-b67'].includes(transfer) || primaries === 'bt2020';
+      if (isHdr && hasHdrToneMapFilters()) {
+        return resolve({
+          colorFilter: 'zscale=transfer=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=primaries=bt709:transfer=bt709:matrix=bt709:range=limited,format=yuv420p',
+          colorPrimaries: 'bt709', colorTransfer: 'bt709', colorSpace: 'bt709', colorRange: 'tv',
+          colorNote: `HDR ${primaries || 'unknown'} / ${transfer || 'unknown'} → SDR BT.709 tone-mapped`,
+        });
+      }
+      if (isHdr) {
+        // Don't lie in the bitstream metadata when this FFmpeg build lacks the
+        // required filters. Preserve source tags; the log makes the limitation visible.
+        console.warn('⚠️ HDR source detected but zscale/tonemap filters are unavailable; preserving source color tags.');
+        return resolve({
+          colorPrimaries: primaries || 'bt2020',
+          colorTransfer: transfer || 'smpte2084',
+          colorSpace: matrix || 'bt2020nc',
+          colorRange: 'tv',
+          colorNote: 'HDR detected; tone mapping unavailable in this FFmpeg build',
+        });
+      }
+      // Standardize SDR output consistently. bt470bg is PAL SD, not the right
+      // color primaries/matrix for the 1080p/720p BT.709 output this pipeline creates.
+      resolve({ colorPrimaries: 'bt709', colorTransfer: 'bt709', colorSpace: 'bt709', colorRange: 'tv', colorNote: 'SDR BT.709' });
+    });
+  });
+}
+
 function sha256File(filePath) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -1379,15 +2982,15 @@ function getOutputOptions(duration, inputHeight = 1920, attempt = 0, enc = {}) {
   const crf = enc.crf != null ? enc.crf : 23;
   const maxrateK = enc.maxrateK != null ? enc.maxrateK : 3800;
   const bufsizeK = enc.bufsizeK != null ? enc.bufsizeK : 5700;
-  let vfFilter = `scale=w=${W}:h=${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,scale=trunc(iw/2)*2:trunc(ih/2)*2`;
+  let vfFilter = `${enc.colorFilter ? enc.colorFilter + ',' : ''}scale=w=${W}:h=${H}:force_original_aspect_ratio=increase,crop=${W}:${H}:(iw-${W})/2:(ih-${H})/2,scale=trunc(iw/2)*2:trunc(ih/2)*2`;
   const base = [
     '-vf', vfFilter,
     '-c:v', 'libx264',
     '-pix_fmt', 'yuv420p',
-    '-color_range', 'tv',
-    '-color_primaries', 'bt470bg',
-    '-color_trc', 'bt709',
-    '-colorspace', 'bt470bg',
+    '-color_range', enc.colorRange || 'tv',
+    '-color_primaries', enc.colorPrimaries || 'bt709',
+    '-color_trc', enc.colorTransfer || 'bt709',
+    '-colorspace', enc.colorSpace || 'bt709',
     '-crf', String(crf),
     '-maxrate', maxrateK + 'k',
     '-bufsize', bufsizeK + 'k',
@@ -1436,6 +3039,9 @@ async function splitVideo(inputPath, outputDir, duration, chunkDuration = 29, in
   if (!Number.isFinite(duration) || duration <= 0) {
     throw new Error(`Invalid video duration: ${duration}`);
   }
+  const colorEnc = await getVideoColorEncoding(inputPath);
+  enc = { ...enc, ...colorEnc };
+  console.log(`🎨 Video color handling: ${colorEnc.colorNote || 'BT.709 default'}`);
   const totalChunks = Math.ceil(duration / chunkDuration);
   console.log(`Splitting into ${totalChunks} chunks of ${chunkDuration}s each`);
 
@@ -1481,6 +3087,9 @@ async function splitVideo(inputPath, outputDir, duration, chunkDuration = 29, in
 
 async function compressVideo(inputPath, outputPath, knownDuration, inputHeight = 1920, enc = {}) {
   const duration = Number.isFinite(knownDuration) ? knownDuration : await getVideoDuration(inputPath);
+  const colorEnc = await getVideoColorEncoding(inputPath);
+  enc = { ...enc, ...colorEnc };
+  console.log(`🎨 Video color handling: ${colorEnc.colorNote || 'BT.709 default'}`);
   let startAttempt = (duration >= 59) ? 1 : 0;
 
   for (let attempt = startAttempt; attempt < MAX_ENCODE_ATTEMPTS; attempt++) {
@@ -1499,11 +3108,12 @@ async function compressVideo(inputPath, outputPath, knownDuration, inputHeight =
     console.log(`🔬 [HASH] Post-FFmpeg local file: ${postFFmpegSha}`);
 
     const sizeMB = fs.statSync(outputPath).size / (1024 * 1024);
-    if (sizeMB <= RETRY_SIZE_MB) {
-      console.log(`✓ Compression successful! Size: ${sizeMB.toFixed(2)}MB`);
+    const maxOutputSizeMB = Number.isFinite(enc.maxSizeMB) ? enc.maxSizeMB : RETRY_SIZE_MB;
+    if (sizeMB <= maxOutputSizeMB) {
+      console.log(`✓ Compression successful! Size: ${sizeMB.toFixed(2)}MB (limit ${maxOutputSizeMB.toFixed(1)}MB)`);
       return;
     }
-    console.log(`⚠️ Attempt ${attempt} failed size check (${sizeMB.toFixed(2)}MB > 15.5MB). Retrying...`);
+    console.log(`⚠️ Attempt ${attempt} failed size check (${sizeMB.toFixed(2)}MB > ${maxOutputSizeMB.toFixed(1)}MB). Retrying...`);
   }
   throw new Error('Video could not be compressed under 16MB even at 540p resolution.');
 }
@@ -1683,7 +3293,7 @@ async function startBaileys() {
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
-      printQRInTerminal: false,  // 🆕 disable QR
+      printQRInTerminal: false,  // QR is rendered manually from connection.update
     });
 
     // NOTE: baileys-antiban v4.10.0 `wrapSocket().sendMessage()` crashes on every
@@ -1699,8 +3309,15 @@ async function startBaileys() {
     rawSock.ev.on('creds.update', saveCreds);
 
     rawSock.ev.on('connection.update', (update) => {
-      const { connection, lastDisconnect } = update;
-      // QR intentionally not printed — we link via pairing code only (below).
+      const { connection, lastDisconnect, qr } = update;
+      // Display the standard WhatsApp QR code in the terminal for device linking.
+      if (qr) {
+        console.log('\n=========================================');
+        console.log('  SCANNE CE QR CODE AVEC WHATSAPP');
+        console.log('  WhatsApp → Appareils connectés → Connecter un appareil');
+        console.log('=========================================\n');
+        qrcode.generate(qr, { small: true });
+      }
       if (connection === 'close') {
         baileysConnected = false;
         const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
@@ -1733,38 +3350,12 @@ async function startBaileys() {
         reconnecting = false;
         reconnectAttempts = 0; // healthy connection — reset backoff
         console.log('✓ Baileys connected to WhatsApp');
+        promptStartupBroadcastOnce();
       }
     });
 
-    // Pairing-code linking (no QR). Retries a few times since requestPairingCode
-    // can fail if called before the socket is fully ready.
-    if (!rawSock.authState.creds.registered) {
-      const phoneNumber = (process.env.WHATSAPP_BUSINESS_NUMBER || '').replace(/\D/g, '');
-      if (!phoneNumber) {
-        console.error('!!! Cannot request pairing code: WHATSAPP_BUSINESS_NUMBER is not set (use full international number, e.g. +9198XXXXXXXX).');
-      } else {
-        let attempts = 0;
-        const requestPair = async () => {
-          attempts++;
-          try {
-            const code = await rawSock.requestPairingCode(phoneNumber);
-            const formatted = code?.match(/.{1,4}/g)?.join('-') || code;
-            console.log('\n=========================================');
-            console.log(`  PAIRING CODE: ${formatted}`);
-            console.log(`  For number: +${phoneNumber}`);
-            console.log('  In WhatsApp on that phone:');
-            console.log('  Settings → Linked Devices → Link a Device');
-            console.log('  → "Link with phone number instead" → enter this code');
-            console.log('=========================================\n');
-          } catch (err) {
-            console.error(`Pairing code attempt ${attempts} failed:`, err.message);
-            if (attempts < 4) setTimeout(requestPair, 5000);
-            else console.error('!!! Could not obtain a pairing code after several tries. Verify WHATSAPP_BUSINESS_NUMBER and redeploy.');
-          }
-        };
-        setTimeout(requestPair, 3000);
-      }
-    }
+    // QR linking: Baileys emits the QR string through connection.update.
+    // No WHATSAPP_BUSINESS_NUMBER or 8-digit pairing code is required.
 
     // Keep Baileys' LID -> phone mappings warm whenever WhatsApp exposes one.
     // This is supplementary; direct message fields and signalRepository lookup
@@ -1810,13 +3401,83 @@ async function startBaileys() {
           continue;
         }
 
-        const text = msg.message.conversation
-          || msg.message.extendedTextMessage?.text
-          || msg.message.imageMessage?.caption
-          || msg.message.videoMessage?.caption
+        // Baileys may wrap incoming media in ephemeral/view-once containers.
+        // Unwrap those containers before reading captions or downloading bytes.
+        let incoming = msg.message;
+        for (let depth = 0; depth < 4 && incoming; depth++) {
+          const wrapped = incoming.ephemeralMessage?.message
+            || incoming.viewOnceMessage?.message
+            || incoming.viewOnceMessageV2?.message
+            || incoming.documentWithCaptionMessage?.message;
+          if (!wrapped) break;
+          incoming = wrapped;
+        }
+
+        const imageMessage = incoming?.imageMessage || null;
+        const videoMessage = incoming?.videoMessage || null;
+        const documentMessage = incoming?.documentMessage || null;
+        const mediaMessage = imageMessage || videoMessage || documentMessage;
+        const mediaMime = String(mediaMessage?.mimetype || '').toLowerCase();
+        const mediaType = imageMessage ? 'image'
+          : videoMessage ? 'video'
+            : documentMessage && mediaMime.startsWith('image/') ? 'image'
+              : documentMessage && mediaMime.startsWith('video/') ? 'video'
+                : null;
+        const text = incoming?.conversation
+          || incoming?.extendedTextMessage?.text
+          || imageMessage?.caption
+          || videoMessage?.caption
+          || documentMessage?.caption
           || '';
+        const customCaption = String(
+          imageMessage?.caption || videoMessage?.caption || documentMessage?.caption || ''
+        ).trim().slice(0, 1000);
+
+        // Ignore WhatsApp protocol/receipt/empty payloads. They can appear in
+        // logs with no readable text; treating them as an empty user message
+        // used to trigger the welcome reply repeatedly after a single "Cc".
+        if (!String(text || '').trim() && !mediaMessage) {
+          console.log(`Ignoring empty/non-chat WhatsApp payload from ${identity.phone || jidToNumber(from)}`);
+          continue;
+        }
+
+        let mediaBuffer = null;
+        if (mediaMessage && mediaType) {
+          try {
+            // WhatsApp sends HEIC/HEIF photos as documents on some devices.
+            // Baileys must download those using the 'document' content type.
+            const downloadType = documentMessage ? 'document' : mediaType;
+            const stream = await downloadContentFromMessage(mediaMessage, downloadType);
+            const chunks = [];
+            let totalBytes = 0;
+            const maxBytes = 64 * 1024 * 1024;
+            for await (const chunk of stream) {
+              totalBytes += chunk.length;
+              if (totalBytes > maxBytes) throw new Error('Média trop volumineux (limite WhatsApp : 64 Mo).');
+              chunks.push(chunk);
+            }
+            mediaBuffer = Buffer.concat(chunks);
+          } catch (downloadError) {
+            console.error('WhatsApp media download failed:', downloadError.message);
+            await sendWhatsAppBotMessage(identity.phone || jidToNumber(from),
+              '❌ Je n’ai pas pu télécharger ce média. Réessaie avec une photo ou une vidéo de moins de 64 Mo.');
+            continue;
+          }
+        }
+        const messageMeta = {
+          // This flag is only interpreted as payment proof while the sales-bot
+          // session is PAYMENT_PENDING; other images can be processed normally.
+          isPaymentProof: Boolean(imageMessage),
+          isIncomingImage: Boolean(imageMessage || (documentMessage && mediaType === 'image')),
+          isIncomingVideo: Boolean(videoMessage || (documentMessage && mediaType === 'video')),
+          mediaBuffer,
+          mediaType,
+          mimetype: mediaMime,
+          customCaption,
+          messageId: msg.key?.id || '',
+        };
         try {
-          await handleIncomingMessage(from, text.trim(), identity);
+          await handleIncomingMessage(from, text.trim(), identity, messageMeta);
         } catch (err) {
           console.error('Message handler error:', err.message);
         }
@@ -1903,12 +3564,12 @@ function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
 // pattern is a CASE-SENSITIVE 9-char token match, so it picks out the token
 // without matching ordinary lowercase words around it.
 const INBOUND_CODE_TEMPLATES = [
-  c => `Hey! Just made my video on MIABE STATUS HD — order no. ${c}. Could you send the HD version? 🙏`,
+  c => `Hey! Just made my video on MIABE STATUS HD — order no. ${c}. Could you send the HD version? `,
   c => `Hi, my reference is ${c}, could you send my compressed video? 😊`,
   c => `Hello! My order number is ${c} — please send my HD status video.`,
   c => `Hi there, ref ${c} — could you send me my video in HD? 🎬`,
   c => `Just finished on MIABE STATUS HD, my reference number ${c}. Please send it over!`,
-  c => `Hey, order ${c} — can you send my compressed video please? 🙏`,
+  c => `Hey, order ${c} — can you send my compressed video please? `,
   c => `Hi! My ref is ${c}, would love my HD video, thank you 😊`,
 ];
 function buildInboundText(code) { return pick(INBOUND_CODE_TEMPLATES)(code); }
@@ -1966,7 +3627,38 @@ async function sendWhatsAppMessage(to, message) {
   if (!sock || !baileysConnected) throw new Error('Baileys not connected');
   const jid = toJid(to);
   await humanPause(jid, 'text');
-  await withTimeout(sock.sendMessage(jid, { text: message }), WA_MESSAGE_TIMEOUT_MS, 'WhatsApp message send');
+  return await withTimeout(sock.sendMessage(jid, { text: message }), WA_MESSAGE_TIMEOUT_MS, 'WhatsApp message send');
+}
+
+// Animate the trailing dots by editing the same WhatsApp message while the photo is processed.
+// If the WhatsApp connection/library does not support message edits, processing continues normally.
+async function startWhatsAppBotLoadingAnimation(phone, baseText) {
+  const jid = toJid(phone);
+  const sent = await sendWhatsAppBotMessage(phone, `${baseText}.`);
+  let stopped = false;
+  const animation = (async () => {
+    let dots = 1;
+    while (!stopped && sent?.key) {
+      await new Promise((resolve) => setTimeout(resolve, 650));
+      if (stopped) break;
+      dots = (dots % 3) + 1;
+      try {
+        await withTimeout(
+          sock.sendMessage(jid, { text: `${baseText}${'.'.repeat(dots)}`, edit: sent.key }),
+          WA_MESSAGE_TIMEOUT_MS,
+          'WhatsApp loading message edit'
+        );
+      } catch (err) {
+        // Editing is a visual enhancement only; do not interrupt media conversion.
+        console.warn('WhatsApp loading animation edit failed:', err.message || err);
+        break;
+      }
+    }
+  })();
+  return async () => {
+    stopped = true;
+    await animation.catch(() => {});
+  };
 }
 
 /**
@@ -2039,13 +3731,364 @@ async function sendWhatsAppVideo(to, videoUrl, caption) {
 }
 
 // ========================
+// WHATSAPP DIRECT MEDIA PROCESSING
+// ========================
+async function makeWhatsAppImageVideo(inputPath, outputPath, addWatermark) {
+  const logoPath = path.join(__dirname, 'miabe-logo-dark.png');
+  const canOverlayLogo = addWatermark && fs.existsSync(logoPath);
+  let command = ffmpeg(inputPath).inputOptions(['-loop 1', '-framerate 30']);
+  if (canOverlayLogo) {
+    command = command.input(logoPath).complexFilter([
+      { filter: 'scale', options: { w: 1080, h: 1920, force_original_aspect_ratio: 'decrease' }, inputs: '0:v', outputs: 'base0' },
+      { filter: 'pad', options: { w: 1080, h: 1920, x: '(ow-iw)/2', y: '(oh-ih)/2', color: 'black' }, inputs: 'base0', outputs: 'base' },
+      { filter: 'scale', options: { w: 220, h: -1 }, inputs: '1:v', outputs: 'logo0' },
+      { filter: 'format', options: 'rgba', inputs: 'logo0', outputs: 'logo1' },
+      { filter: 'colorchannelmixer', options: { aa: 0.72 }, inputs: 'logo1', outputs: 'logo' },
+      { filter: 'overlay', options: { x: 'W-w-28', y: 'H-h-40', format: 'auto' }, inputs: ['base', 'logo'], outputs: 'outv' },
+    ]).outputOptions(['-map [outv]', '-t 10', '-r 30', '-an', '-c:v libx264', '-pix_fmt yuv420p', '-movflags +faststart']);
+  } else {
+    command = command.videoFilters([
+      { filter: 'scale', options: { w: 1080, h: 1920, force_original_aspect_ratio: 'decrease' } },
+      { filter: 'pad', options: { w: 1080, h: 1920, x: '(ow-iw)/2', y: '(oh-ih)/2', color: 'black' } },
+    ]).outputOptions(['-t 10', '-r 30', '-an', '-c:v libx264', '-pix_fmt yuv420p', '-movflags +faststart']);
+  }
+  await new Promise((resolve, reject) => {
+    command
+      .on('end', resolve)
+      .on('error', (err) => reject(new Error(`Conversion photo en vidéo: ${err.message}`)))
+      .save(outputPath);
+  });
+}
+
+async function addWhatsAppLogoWatermark(inputPath, outputPath) {
+  const logoPath = path.join(__dirname, 'miabe-logo-dark.png');
+  if (!fs.existsSync(logoPath)) {
+    // Keep the job functional if the optional logo asset was not deployed.
+    await fs.promises.copyFile(inputPath, outputPath);
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    ffmpeg(inputPath)
+      .input(logoPath)
+      .complexFilter([
+        { filter: 'scale', options: { w: 220, h: -1 }, inputs: '1:v', outputs: 'logo0' },
+        { filter: 'format', options: 'rgba', inputs: 'logo0', outputs: 'logo1' },
+        { filter: 'colorchannelmixer', options: { aa: 0.72 }, inputs: 'logo1', outputs: 'logo' },
+        { filter: 'overlay', options: { x: 'W-w-28', y: 'H-h-40', format: 'auto' }, inputs: ['0:v', 'logo'], outputs: 'outv' },
+      ])
+      .outputOptions(['-map [outv]', '-map 0:a?', '-c:v libx264', '-preset veryfast', '-crf 20', '-pix_fmt yuv420p', '-c:a aac', '-b:a 128k', '-movflags +faststart'])
+      .on('end', resolve)
+      .on('error', (err) => reject(new Error(`Ajout du watermark MIABE: ${err.message}`)))
+      .save(outputPath);
+  });
+}
+
+// In-memory per-user media prompt. Buffers are temporary and expire if the user
+// leaves the conversation; this prevents abandoned large videos accumulating forever.
+const whatsappCaptionFlows = new Map();
+const WHATSAPP_MEDIA_FLOW_TTL_MS = Math.max(60_000, Number.parseInt(process.env.WHATSAPP_MEDIA_FLOW_TTL_MS || '600000', 10) || 600000);
+const WHATSAPP_BOT_START_KEYWORDS = new Set(['menu']);
+const WHATSAPP_BOT_BUY_KEYWORDS = new Set(['acheter']);
+const WHATSAPP_GLOBAL_HELP_COMMANDS = new Set(['aide', 'commandes', 'help', 'start', 'commencer', 'tuto', 'tutoriel', 'guide', 'mon compte', 'compte', 'abonnement', 'mon abonnement', 'offre', 'mon offre']);
+const WHATSAPP_GLOBAL_RESTART_COMMANDS = new Set(['menu', 'acheter']);
+
+function clearWhatsAppMediaFlow(phone) {
+  const flow = whatsappCaptionFlows.get(phone);
+  if (!flow) return false;
+  // Dropping the map reference releases the potentially large media buffer for GC.
+  whatsappCaptionFlows.delete(phone);
+  return true;
+}
+
+function setWhatsAppMediaFlow(phone, flow) {
+  whatsappCaptionFlows.set(phone, { ...flow, createdAt: Date.now(), expiresAt: Date.now() + WHATSAPP_MEDIA_FLOW_TTL_MS });
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [phone, flow] of whatsappCaptionFlows.entries()) {
+    if (!flow || Number(flow.expiresAt || (Number(flow.createdAt || 0) + WHATSAPP_MEDIA_FLOW_TTL_MS)) <= now) {
+      whatsappCaptionFlows.delete(phone);
+      sendWhatsAppBotMessage(phone, '⌛ Étape expirée. Renvoie ta photo/vidéo pour recommencer.').catch(err => console.error('Media-flow expiry notification failed:', err.message));
+    }
+  }
+}, 60_000).unref?.();
+
+async function processIncomingWhatsAppMedia(from, identity, messageMeta = {}) {
+  const phone = normalizePhone(identity.phone || jidToNumber(from));
+  const user = readUsers()[phone];
+  const access = accountAccess(user);
+  if (!access.access) return false;
+
+  const buffer = messageMeta.mediaBuffer;
+  const mediaType = messageMeta.mediaType;
+  if (!Buffer.isBuffer(buffer) || !buffer.length || !['image', 'video'].includes(mediaType)) return false;
+  if (buffer.length > 64 * 1024 * 1024) {
+    await sendWhatsAppBotMessage(phone, '❌ Ce fichier dépasse la limite de 64 Mo. Envoie un fichier plus léger.');
+    return true;
+  }
+
+  const workId = uuidv4();
+  const inputMime = String(messageMeta.mimetype || '').toLowerCase();
+  const inputExt = mediaType === 'image'
+    ? (inputMime.includes('heic') ? '.heic' : inputMime.includes('heif') ? '.heif' : inputMime.includes('png') ? '.png' : inputMime.includes('webp') ? '.webp' : '.jpg')
+    : (String(messageMeta.mimetype).includes('webm') ? '.webm' : String(messageMeta.mimetype).includes('quicktime') ? '.mov' : '.mp4');
+  const inputPath = path.join('uploads', `wa_${workId}${inputExt}`);
+  const sourcePath = path.resolve(inputPath);
+  const preparedPath = path.resolve('uploads', `wa_prepared_${workId}.mp4`);
+  const watermarkedPath = path.resolve('uploads', `wa_watermarked_${workId}.mp4`);
+  const outputPath = path.resolve('compressed', `wa_result_${workId}.mp4`);
+  const isTrial = access.status === 'TRIAL';
+  let duration = 10;
+  let stopLoadingAnimation = null;
+  try {
+    await fs.promises.mkdir(path.dirname(sourcePath), { recursive: true });
+    await fs.promises.writeFile(sourcePath, buffer);
+    if (mediaType === 'image') {
+      stopLoadingAnimation = await startWhatsAppBotLoadingAnimation(
+        phone,
+        '🖼️ Photo reçue ! Je la transforme en vidéo de 10 secondes'
+      );
+    } else {
+      await sendWhatsAppBotMessage(phone, '🎬 Vidéo reçue ! Je prépare ta vidéo HD…');
+    }
+
+    let processInput = sourcePath;
+    if (mediaType === 'image') {
+      await makeWhatsAppImageVideo(sourcePath, preparedPath, isTrial);
+      processInput = preparedPath;
+    } else if (isTrial) {
+      await addWhatsAppLogoWatermark(sourcePath, watermarkedPath);
+      processInput = watermarkedPath;
+    }
+
+    duration = await getVideoDuration(processInput, mediaType === 'image' ? 10 : null);
+    const dimensions = await getVideoDimensions(processInput);
+    const longVideoMode = messageMeta.longVideoMode || null;
+    if (mediaType === 'video' && duration > 60 && !longVideoMode) {
+      setWhatsAppMediaFlow(phone, {
+        state: 'WAITING_LONG_VIDEO_CHOICE',
+        messageMeta: { ...messageMeta, longVideoMode: undefined },
+      });
+      await sendWhatsAppBotMessage(phone,
+        `⏱️ Vidéo : ${Math.round(duration)} s. Choisis :\n\n` +
+        '*1️⃣ 1080p* — plusieurs parties, meilleure qualité\n' +
+        '*2️⃣ 720p* — un seul fichier, qualité réduite\n\n' +
+        'Réponds *1* ou *2*. *ANNULER* pour arrêter.'
+      );
+      return true;
+    }
+
+    const caption = String(messageMeta.customCaption || '').trim().slice(0, 1000);
+    if (mediaType === 'image' || duration <= 29) {
+      await compressVideo(processInput, outputPath, duration, dimensions.height || 1920);
+      await sendWhatsAppVideo(from, outputPath, caption);
+    } else if (longVideoMode === 'single720') {
+      const single720Profile = { ...LONG_CLIP_ENC, maxSizeMB: 63 };
+      await compressVideo(processInput, outputPath, duration, dimensions.height || 1920, single720Profile);
+      await sendWhatsAppVideo(from, outputPath, caption);
+    } else {
+      // Default for long videos: split into 29-second parts using the 1080p profile
+      // so the user can publish each part as a Status without forced 720p downscaling.
+      const parts = await splitVideo(processInput, 'compressed', duration, 29, dimensions.height || 1920, {});
+      for (let i = 0; i < parts.length; i++) {
+        const partCaption = i === 0
+          ? caption
+          : `MIABE STATUS HD • Partie ${i + 1}/${parts.length}`;
+        await sendWhatsAppVideo(from, parts[i], partCaption);
+        await fs.promises.unlink(parts[i]).catch(() => {});
+      }
+    }
+    await sendWhatsAppBotMessage(phone, '✅ Terminé ! Voici ton média HD. Tu peux en envoyer un autre.');
+    return true;
+  } catch (err) {
+    console.error(`WhatsApp media processing failed for ${phone}:`, err.stack || err.message);
+    if (['image/heic', 'image/heif'].includes(String(messageMeta.mimetype || '').toLowerCase())) {
+      await sendWhatsAppBotMessage(phone, '❌ Photo HEIC illisible. Convertis-la en *JPG* puis renvoie-la. *TUTO* si besoin.');
+    } else {
+      await sendWhatsAppBotMessage(phone, '❌ Traitement impossible. Essaie une vidéo plus courte ou une image JPG/PNG. *TUTO* si besoin.');
+    }
+    return true;
+  } finally {
+    if (stopLoadingAnimation) await stopLoadingAnimation().catch(() => {});
+    for (const filePath of [sourcePath, preparedPath, watermarkedPath, outputPath]) {
+      await fs.promises.unlink(filePath).catch(() => {});
+    }
+  }
+}
+
+// ========================
 // INCOMING MESSAGE HANDLER
 // (your old webhook logic, transport-swapped)
 // ========================
-async function handleIncomingMessage(from, text, identity = {}) {
+async function handleIncomingMessage(from, text, identity = {}, messageMeta = {}) {
   const senderPhone = normalizePhone(identity.phone || jidToNumber(from));
   const senderUserId = identity.userId || (from.endsWith('@lid') ? jidToNumber(from) : senderPhone.replace(/^\+/, ''));
   console.log(`Message from ${senderPhone} [ID ${senderUserId}]: ${text}`);
+
+  // IMPORTANT ROUTING ORDER:
+  // 1) AUTH code -> website authentication
+  // 2) 9-character media code -> video delivery
+  // 3) everything else -> subscription sales bot
+  // The sales bot must NEVER get first choice on an AUTH/media code, otherwise
+  // a valid video code can be mistaken for a subscription conversation.
+  const rawIncomingText = String(text || '');
+  const hasWebsiteAuthCode = /\bAUTH-[A-Z0-9]{6}\b/i.test(rawIncomingText);
+  const hasMediaActivationCode =
+       /\bcode\b\s*(?:is)?\s*:?\s*[A-Z0-9]{9}\b/i.test(rawIncomingText)
+    || /\bActivation Code[:\s]+[A-Z0-9]{9}\b/i.test(rawIncomingText)
+    || /\b[A-Z0-9]{9}\b/.test(rawIncomingText);
+
+  // Route explicit admin commands before code detection. Some generated order IDs
+  // can contain 9 alphanumeric characters and must not be mistaken for media codes.
+  const looksLikeAdminCommand = /^(?:(?:YES|NO|OUI|OK|VALIDER|NON|REFUSER)\s*\d{10}|CMD|YES|OUI|NO|AIDE|ADMIN|HELP|LISTE|USERS|COMMANDES|COMMANDE|OK|VALIDER|NON|REFUSER|OFF|REVOQUER|RÉVOQUER|RESILIER|RÉSILIER|ANNULER|INFO|STATUT|ON|ACTIVER)\b/i.test(rawIncomingText.trim());
+  if (looksLikeAdminCommand || (!hasWebsiteAuthCode && !hasMediaActivationCode)) {
+    try {
+      const adminHandled = await handleWhatsAppAdminCommand(senderPhone, rawIncomingText);
+      if (adminHandled) return;
+    } catch (err) {
+      console.error(`WhatsApp admin command error for ${senderPhone}:`, err?.stack || err?.message || err);
+      try { if (isWhatsAppAdmin(senderPhone)) await sendWhatsAppBotMessage(senderPhone, '❌ Erreur admin. Vérifie les logs du serveur.'); } catch (_) {}
+      return;
+    }
+  }
+
+  // En maintenance, les clients reçoivent le message prévu. Les admins gardent l'accès
+  // aux commandes et peuvent désactiver la maintenance depuis WhatsApp ou le terminal.
+  if (maintenanceState.enabled && !isWhatsAppAdmin(senderPhone)) {
+    const maintenanceMessage = maintenanceState.message || '🛠️ MIABE STATUS HD est en maintenance. Réessaie un peu plus tard.';
+    await sendWhatsAppBotMessage(senderPhone, maintenanceMessage);
+    return;
+  }
+
+  // For videos longer than one minute, let the user choose between maximum-quality
+  // 1080p parts or one lower-bitrate 720p file. The media buffer is retained in
+  // memory in the flow while the user makes this choice.
+  let captionFlow = whatsappCaptionFlows.get(senderPhone);
+  const normalizedPublicCommand = rawIncomingText.trim().toLowerCase();
+
+  // Global navigation commands must work even while a caption or long-video choice is pending.
+  // MENU/ACHETER intentionally cancel the pending media job to release its buffer; help/account
+  // commands keep it pending so the user can return to the question afterwards.
+  if (!messageMeta?.mediaBuffer && !hasWebsiteAuthCode && !hasMediaActivationCode) {
+    if (['annuler', 'cancel'].includes(normalizedPublicCommand) && captionFlow) {
+      clearWhatsAppMediaFlow(senderPhone);
+      await sendWhatsAppBotMessage(senderPhone, '✅ Annulé. Renvoie un média ou envoie *MENU*.');
+      return;
+    }
+    if (WHATSAPP_GLOBAL_RESTART_COMMANDS.has(normalizedPublicCommand) && captionFlow) {
+      clearWhatsAppMediaFlow(senderPhone);
+      await sendWhatsAppBotMessage(senderPhone, 'ℹ️ Étape annulée. Tu peux renvoyer ton média après.');
+      captionFlow = null;
+    }
+    if (['tuto', 'tutoriel', 'guide'].includes(normalizedPublicCommand)) {
+      await sendWhatsAppBotMessage(senderPhone, botTutorialText());
+      return;
+    }
+    if (['aide', 'commandes', 'help', 'start', 'commencer'].includes(normalizedPublicCommand)) {
+      await sendWhatsAppBotMessage(senderPhone, botHelpText(senderPhone));
+      return;
+    }
+    if (WHATSAPP_GLOBAL_HELP_COMMANDS.has(normalizedPublicCommand)) {
+      const botHandled = await handleWhatsAppSalesBot(senderPhone, rawIncomingText, senderUserId, messageMeta);
+      if (botHandled) return;
+    }
+  }
+
+  // If an old pending flow has expired, do not process the user's reply against stale state.
+  if (captionFlow && Number(captionFlow.expiresAt || 0) > 0 && captionFlow.expiresAt <= Date.now()) {
+    clearWhatsAppMediaFlow(senderPhone);
+    await sendWhatsAppBotMessage(senderPhone, '⌛ Étape expirée. Renvoie ta photo/vidéo pour recommencer.');
+    return;
+  }
+
+  if (captionFlow?.state === 'WAITING_LONG_VIDEO_CHOICE' && !messageMeta?.mediaBuffer && !hasWebsiteAuthCode && !hasMediaActivationCode) {
+    const answer = String(text || '').trim().toLowerCase();
+    if (['1', 'decouper', 'découper', 'parties', '1080p', 'hd'].includes(answer)) {
+      whatsappCaptionFlows.delete(senderPhone);
+      await processIncomingWhatsAppMedia(from, identity, { ...captionFlow.messageMeta, longVideoMode: 'split1080' });
+      return;
+    }
+    if (['2', 'unique', 'une seule', 'seule', '720p', 'compresser'].includes(answer)) {
+      whatsappCaptionFlows.delete(senderPhone);
+      await processIncomingWhatsAppMedia(from, identity, { ...captionFlow.messageMeta, longVideoMode: 'single720' });
+      return;
+    }
+    await sendWhatsAppBotMessage(senderPhone,
+      '🤔 Choisis une option en répondant *1* ou *2* :\n\n' +
+      '*1* — Découper en plusieurs parties en conservant la meilleure qualité possible en 1080p.\n' +
+      '*2* — Recevoir un seul fichier en 720p, avec une compression plus forte.\n\n' +
+      '⚠️ Une vidéo unique de plus de 60 secondes peut ne pas être publiable en un seul Statut WhatsApp.'
+    );
+    return;
+  }
+
+  // Once the bot explicitly asks for caption text, treat the next ordinary text as
+  // the caption itself (even if it is 'oui', 'non', or '1'). Global commands and
+  // ANNULER have already been handled above.
+  if (captionFlow?.state === 'WAITING_CAPTION_TEXT' && !messageMeta?.mediaBuffer && !hasWebsiteAuthCode && !hasMediaActivationCode) {
+    const customCaption = String(text || '').trim().slice(0, 1000);
+    if (!customCaption) {
+      await sendWhatsAppBotMessage(senderPhone, 'La légende est vide. Écris une légende ou envoie *ANNULER* pour abandonner.');
+      return;
+    }
+    clearWhatsAppMediaFlow(senderPhone);
+    await processIncomingWhatsAppMedia(from, identity, { ...captionFlow.messageMeta, customCaption });
+    return;
+  }
+
+  // Handle the photo/video caption question before the subscription conversation.
+  if (captionFlow && !messageMeta?.mediaBuffer && !hasWebsiteAuthCode && !hasMediaActivationCode) {
+    const answer = String(text || '').trim().toLowerCase();
+    if (['oui', 'o', 'yes', 'y', '1'].includes(answer)) {
+      captionFlow.state = 'WAITING_CAPTION_TEXT';
+      setWhatsAppMediaFlow(senderPhone, captionFlow);
+      await sendWhatsAppBotMessage(senderPhone, '✍️ Envoie la légende en un message. *ANNULER* pour arrêter.');
+      return;
+    }
+    if (['non', 'n', 'no', '2'].includes(answer)) {
+      whatsappCaptionFlows.delete(senderPhone);
+      await processIncomingWhatsAppMedia(from, identity, { ...captionFlow.messageMeta, customCaption: '' });
+      return;
+    }
+    await sendWhatsAppBotMessage(senderPhone,
+      '🤔 Je n’ai pas compris ta réponse.\n\n' +
+      '➡️ Réponds *OUI* pour écrire une légende, ou *NON* pour continuer sans légende.\n' +
+      'Toute autre réponse doit être OUI ou NON. Envoie *ANNULER* pour abandonner ou *MENU* pour voir les offres.'
+    );
+    return;
+  }
+
+  // Les médias ne doivent jamais être interprétés comme une réponse textuelle
+  // du parcours d'achat (par exemple une référence de paiement manquante).
+  // On traite donc le média normalement, même si une commande est en attente,
+  // sans effacer ni modifier la session PAYMENT_PENDING.
+  if (messageMeta?.mediaBuffer && !hasWebsiteAuthCode && !hasMediaActivationCode) {
+    let user = readUsers()[senderPhone];
+    if (!user && !phoneHasAccountHistory(senderPhone)) {
+      user = ensureBotUser(senderPhone, senderUserId, { trialOfferEligible: true });
+      await sendWhatsAppBotMessage(senderPhone, botTrialPromptText());
+      return;
+    }
+    const access = accountAccess(user);
+    if (!access.access) {
+      await sendWhatsAppBotMessage(senderPhone, '🔒 Active ton essai ou abonnement via *MENU*, puis renvoie ton média.');
+      return;
+    }
+    setWhatsAppMediaFlow(senderPhone, { state: 'ASK_CAPTION_CONFIRMATION', messageMeta: { ...messageMeta, customCaption: '' } });
+    await sendWhatsAppBotMessage(senderPhone, '✅ Média reçu ! Ajouter une légende ? Réponds *OUI* ou *NON*.');
+    return;
+  }
+
+  // SALES BOT handles text messages only, never media payloads.
+  if (!messageMeta?.mediaBuffer && !hasWebsiteAuthCode && !hasMediaActivationCode) {
+    try {
+      const botHandled = await handleWhatsAppSalesBot(senderPhone, text, senderUserId, messageMeta);
+      if (botHandled) return;
+    } catch (err) {
+      console.error(`WhatsApp sales bot error for ${senderPhone}:`, err.message);
+    }
+  }
 
   // WEBSITE AUTH FLOW: only the AUTH-XXXXXX token matters. Everything else
   // in the WhatsApp message is ignored, including the explanatory text.
@@ -3059,7 +5102,7 @@ Local: http://localhost:${PORT}
           removed++;
         }
       }
-      console.log(`🔑 RESET_BAILEYS=true → cleared ${removed} saved session file(s). A new pairing code / QR will appear below. Set RESET_BAILEYS=false after linking.`);
+      console.log(`🔑 RESET_BAILEYS=true → cleared ${removed} saved session file(s). A a new WhatsApp QR code will appear below. Set RESET_BAILEYS=false after linking.`);
     } catch (e) {
       console.error('Failed to clear baileys_auth:', e.message);
     }
